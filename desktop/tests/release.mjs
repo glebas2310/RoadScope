@@ -12,6 +12,7 @@ const [exe, workingDir] = process.argv.slice(2);
 const data = join(workingDir, "data");
 const system = process.env.SystemRoot;
 const powershell = join(system, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+const reg = join(system, "System32", "reg.exe");
 const exec = promisify(execFile);
 const cleanEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
   !/^(path|python.*|virtual_env|conda.*|roadscope_python)$/i.test(key)));
@@ -29,25 +30,34 @@ async function debugPort() {
 async function run(extraEnv, check) {
   const port = await debugPort();
   const origin = "http://127.0.0.1:" + port;
-  const process = spawn(exe, [], {
-    cwd: workingDir,
-    env: {
-      ...cleanEnv,
-      ...extraEnv,
-      WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: "--remote-debugging-port=" + port,
-    },
-    stdio: "ignore",
-  });
-
-  const exited = Promise.race([
-    once(process, "exit"),
-    once(process, "error").then(([error]) => { throw error; }),
-  ]);
-  exited.catch(() => {});
+  const flags = "--remote-debugging-address=127.0.0.1 --remote-debugging-port=" + port;
+  const profile = join(workingDir, "WebView2-" + port);
+  const policy = "HKLM\\Software\\Policies\\Microsoft\\Edge\\WebView2";
+  const appIds = [basename(exe).toLowerCase(), "app.roadscope.desktop"];
+  const overrides = [];
+  const runner = process.env.GITHUB_ACTIONS === "true";
+  let app;
   let browser;
   let window;
-  let exitCode;
   try {
+    // Elevated WebView2 hosts accept machine policy but ignore the local environment.
+    if (runner) {
+      for (const [name, value] of [["AdditionalBrowserArguments", flags], ["UserDataFolder", profile]]) {
+        for (const appId of appIds) {
+          const key = policy + "\\" + name;
+          await exec(reg, ["add", key, "/v", appId, "/t", "REG_SZ", "/d", value, "/f", "/reg:64"]);
+          overrides.push([key, appId]);
+        }
+      }
+    }
+    const env = runner ? cleanEnv : {
+      ...cleanEnv,
+      WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: flags,
+      WEBVIEW2_USER_DATA_FOLDER: profile,
+    };
+    app = spawn(exe, [], { cwd: workingDir, env: { ...env, ...extraEnv }, stdio: "ignore" });
+    const exited = once(app, "exit");
+    exited.catch(() => {});
     for (let attempt = 0; attempt < 120; attempt++) {
       const version = await fetch(origin + "/json/version", { signal: AbortSignal.timeout(500) }).catch(() => null);
       if (version?.ok) break;
@@ -58,16 +68,29 @@ async function run(extraEnv, check) {
     browser = await chromium.connectOverCDP(origin, { timeout: 10000 });
     const [context] = browser.contexts();
     window = context.pages()[0] ?? await context.waitForEvent("page", { timeout: 10000 });
+    window.on("pageerror", error => console.error("WebView2:", error.message));
+    window.on("console", message => {
+      if (message.type() === "error") console.error("WebView2:", message.text());
+    });
     await check(window);
     await exec(powershell, ["-NoProfile", "-NonInteractive", "-Command",
-      `if (-not [Diagnostics.Process]::GetProcessById(${process.pid}).CloseMainWindow()) { exit 1 }`]);
+      `if (-not [Diagnostics.Process]::GetProcessById(${app.pid}).CloseMainWindow()) { exit 1 }`]);
     const result = await Promise.race([exited, delay(10000)]);
     assert.ok(result, "RoadScope.exe did not exit after closing its window");
-    [exitCode] = result;
-    assert.equal(exitCode, 0);
+    assert.equal(result[0], 0);
+  } catch (error) {
+    if (window) {
+      console.error("WebView2 page:", new URL(window.url()).pathname,
+        await window.locator("#startup-status").textContent({ timeout: 1000 }).catch(() => ""));
+      await window.screenshot({ path: join(workingDir, "RoadScope-smoke-failure.png"), timeout: 3000 }).catch(() => {});
+    }
+    throw error;
   } finally {
-    if (process.exitCode === null) process.kill();
+    if (app?.exitCode === null) app.kill();
     await browser?.close().catch(() => {});
+    for (const [key, appId] of overrides.reverse()) {
+      await exec(reg, ["delete", key, "/v", appId, "/f", "/reg:64"]);
+    }
   }
 }
 
@@ -100,7 +123,7 @@ try {
   assert.equal(response, null, "Backend was still listening after the app closed");
 
   await run({ ROADSCOPE_PYTHON: join(workingDir, "missing.exe") }, async window => {
-    await window.getByRole("alert").filter({ hasText: "Не удалось запустить локальный сервис" }).waitFor();
+    await window.getByRole("alert").filter({ hasText: "Не удалось запустить локальный сервис" }).waitFor({ timeout: 15000 });
     assert.equal(new URL(window.url()).origin, "http://tauri.localhost");
     assert.match(await window.locator("#startup-log").textContent(), /startup\.log$/);
     await window.screenshot({ path: join(workingDir, "RoadScope-startup-error.png") });

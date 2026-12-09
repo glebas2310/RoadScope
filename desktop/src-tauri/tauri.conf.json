@@ -25,6 +25,9 @@
     "targets": ["nsis"],
     "resources": { "binaries/sidecar/": "sidecar/" },
     "icon": ["icons/icon.ico"],
-    "windows": { "webviewInstallMode": { "type": "offlineInstaller" } }
+    "windows": {
+      "webviewInstallMode": { "type": "offlineInstaller" },
+      "nsis": { "compression": "zlib" }
+    }
   }
 }
