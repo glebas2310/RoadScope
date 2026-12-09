@@ -1,0 +1,11 @@
+{
+  "weights": "samdutse.pt",
+  "weights_url": "https://huggingface.co/Samdutse/pothole-yolov8/resolve/main/best.pt",
+  "sha256": "1067a09d37e4e9081164e6d6da337ad66d8ec7a884a6a194e58703beee804aa2",
+  "confidence": 0.33,
+  "nms_iou": 0.45,
+  "image_size": 640,
+  "class_id": 0,
+  "class_name": "Pothole",
+  "device": "auto"
+}

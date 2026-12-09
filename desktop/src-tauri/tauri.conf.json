@@ -1,0 +1,24 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "RoadScope",
+  "version": "0.1.0",
+  "identifier": "app.roadscope.desktop",
+  "build": { "frontendDist": "../ui" },
+  "app": {
+    "windows": [{
+      "label": "main",
+      "title": "RoadScope",
+      "width": 1366,
+      "height": 768,
+      "minWidth": 700,
+      "minHeight": 500,
+      "url": "startup.html"
+    }]
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis"],
+    "externalBin": ["binaries/roadscope-backend"],
+    "icon": ["icons/icon.ico"]
+  }
+}

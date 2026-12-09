@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>RoadScope</title>
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <div id="app" class="shell">
+    <header class="titlebar">
+      <div class="brand"><span class="brand-icon" data-icon="route"></span><strong>RoadScope</strong></div>
+      <div class="title-context" id="context">Рабочая область</div>
+      <div class="local-status"><span class="status-dot" id="local-dot"></span><span id="local-label">Подключение…</span></div>
+    </header>
+    <aside class="sidebar" aria-label="Навигация">
+      <nav id="nav"></nav>
+      <section class="saved">
+        <h2>Территории</h2>
+        <div id="saved-areas"></div>
+      </section>
+      <div class="sidebar-bottom" id="source-status"></div>
+    </aside>
+    <main id="main" class="main"></main>
+    <aside id="inspector" class="inspector" aria-label="Инспектор"></aside>
+    <footer class="statusbar">
+      <span id="footer-location">EPSG:4326</span>
+      <span id="footer-feedback" role="status"></span>
+      <span class="footer-keyboard">Ctrl+F · Поиск</span>
+    </footer>
+  </div>
+  <dialog id="preview"><div id="preview-content"></div></dialog>
+</body>
+</html>

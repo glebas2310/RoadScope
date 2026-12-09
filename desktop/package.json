@@ -1,0 +1,8 @@
+{
+  "name": "roadscope-desktop",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": { "desktop": "tauri build", "test": "node --test ../desktop/tests/map.test.mjs" },
+  "devDependencies": { "@tauri-apps/cli": "2.10.1", "playwright": "1.58.2" }
+}
