@@ -2,7 +2,7 @@ name: RoadScope Windows
 
 on:
   push:
-    branches: [main]
+    branches: [main, fix/tauri-desktop]
   workflow_dispatch:
 
 permissions:
@@ -10,30 +10,53 @@ permissions:
 
 jobs:
   windows:
-    runs-on: windows-2022
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: '3.13'
           architecture: x64
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Install Rust and desktop dependencies
+        run: |
+          rustup toolchain install stable --profile minimal --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup default stable
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm install --prefix desktop
       - name: Install ML runtime and fetch the exact model
         run: |
           python -m pip install "torch==2.15.0" "torchvision==0.29.2" --index-url https://download.pytorch.org/whl/cpu
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -m pip install -r backend/requirements-ml.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -m scripts.fetch_model
-      - name: Test and build
+      - name: Test source and build the Tauri 2 installer
         run: |
           python -m unittest discover -s backend/tests -v
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          .\scripts\build-standalone.ps1 -Python (Get-Command python).Source
-          .\scripts\test-standalone.ps1
-      - name: Publish Windows installer
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm test --prefix desktop
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\scripts\build-windows.ps1 -Python (Get-Command python).Source
+      - name: Install and launch the release EXE
+        run: .\scripts\test-windows.ps1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: release-startup-check
+          path: |
+            .work/desktop-check-*/*.png
+            .work/desktop-check-*/data/startup.log
+      - name: Publish verified Windows installer
+        if: github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
           $tag = 'windows-' + $env:GITHUB_SHA.Substring(0, 12)
-          $installer = '.work/windows-release/RoadScope-Setup-x64.exe'
-          gh release create $tag $installer --target $env:GITHUB_SHA --title 'RoadScope Windows x64' --notes 'Includes samdutse.pt, the RoadScope interface and a CPU inference runtime.'
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $installer = '.work/tauri-release/RoadScope-Setup-x64.exe'
+          gh release create $tag $installer --target $env:GITHUB_SHA --title 'RoadScope Windows x64 (Tauri 2)' --notes 'Includes the embedded interface, the Python sidecar, samdutse.pt, a CPU inference runtime, and offline WebView2 installation.'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

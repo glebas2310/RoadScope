@@ -7,7 +7,7 @@ dist/
 target/
 *.sqlite3*
 *.secret
-desktop/src-tauri/binaries/*.exe
+desktop/src-tauri/binaries/
 models/*.pt
 models/*.torchscript
 models/*.pth
