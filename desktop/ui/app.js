@@ -108,6 +108,16 @@ function updateMap() {
   map.canvas.classList.toggle("drawing", state.mode === "polygon");
   map.refresh();
 }
+function mapillaryLabel() {
+  return ({
+    missing: "Токен не установлен", saved: "Токен сохранён. Требуется проверка",
+    checking: "Проверка подключения", connected: "Подключено", invalid: "Неверный токен",
+    forbidden: "Нет доступа к API", limited: "Ограничение запросов", network: "Ошибка сети",
+    unavailable: "API временно недоступен", bad_request: "Ошибка параметров запроса",
+    storage: "Ошибка хранилища Windows",
+  })[state.status?.mapillary?.state] || "Статус неизвестен";
+}
+
 function renderNav() {
   $("#nav").innerHTML = navigation.map(([id, glyph, label]) =>
     `<button class="nav-button" type="button" data-page="${id}" title="${label}" aria-label="${label}" ${state.page === id ? 'aria-current="page"' : ""}>${icon(glyph)}<span>${label}</span></button>`).join("");
@@ -116,7 +126,7 @@ function renderNav() {
     : '<p class="meta">Нет сохранённых территорий</p>';
   const s = state.status;
   $("#source-status").innerHTML = s ? `
-    <div class="source-mini"><span class="status-dot ${s.mapillary_configured ? "ready" : ""}"></span> Mapillary · ${s.mapillary_configured ? "токен сохранён" : "без токена"}</div>
+    <div class="source-mini" id="mapillary-source-status"><span class="status-dot ${s.mapillary?.state === "connected" ? "ready" : ""}"></span> Mapillary · ${mapillaryLabel()}</div>
     <div class="source-mini"><span class="status-dot ${s.model ? "ready" : ""}"></span> Модель · ${s.model ? "подключена" : "не подключена"}</div>` : "";
   $("#context").textContent = state.active?.name || "Рабочая область";
   document.querySelectorAll("[data-page]").forEach(node => node.onclick = () => go(node.dataset.page));
@@ -304,7 +314,7 @@ function viewMapInspector() {
   const roadStatus = !state.active ? "Сначала сохраните территорию." : state.roads === null ? "Дорожная сеть ещё не загружена."
     : state.roads.length ? `${number(state.roads.length)} сегм. · ${distance(state.roads.reduce((total, road) => total + road.length_m, 0))}`
     : "Дороги в выбранных границах не найдены.";
-  const shotStatus = !state.status?.mapillary_configured ? "Подключите токен Mapillary в настройках."
+  const shotStatus = !state.status?.mapillary_configured ? mapillaryLabel()
     : !state.active ? "Выберите сохранённую территорию." : state.images ? `${state.images.images.length} снимков в выбранных границах.`
       : "Поиск снимков ещё не запускался.";
   const sources = panel("Источники территории", "layers", `
@@ -414,6 +424,8 @@ async function fetchImages() {
       if (state.active?.id === id) { state.images = images; updateMap(); }
     } catch (err) {
       if (state.active?.id === id) state.imageError = err.message;
+    } finally {
+      await refreshMapillaryStatus();
     }
   });
 }
@@ -439,6 +451,21 @@ async function openMapillary(id) {
     });
   } catch (err) {
     if (dialog.open) modal("Снимок Mapillary", error(err.message));
+  } finally {
+    await refreshMapillaryStatus();
+  }
+}
+
+async function refreshMapillaryStatus() {
+  try {
+    await refreshStatus();
+    renderNav();
+    renderInspector();
+    const feedback = $("#token-feedback");
+    if (feedback) feedback.textContent = state.status.mapillary?.detail || mapillaryLabel();
+  } catch {
+    const feedback = $("#token-feedback");
+    if (feedback) feedback.textContent = "Не удалось получить состояние локального сервиса.";
   }
 }
 
@@ -452,8 +479,8 @@ function renderSettings() {
         <form id="token-form" class="action-stack">
           <label class="field-label">Mapillary Access Token<input class="field" type="password" id="token" autocomplete="off" required></label>
           <div class="actions"><button class="control primary">Проверить и сохранить</button>
-          ${s?.mapillary_configured ? button("Удалить токен", 'id="delete-token"') : ""}</div>
-          <p class="meta" role="status" id="token-feedback"></p>
+          ${s?.mapillary_configured ? button("Проверить сохранённый токен", 'id="recheck-token"') + button("Удалить токен", 'id="delete-token"') : ""}</div>
+          <p class="meta" role="status" id="token-feedback">${esc(s?.mapillary?.detail || mapillaryLabel())}</p>
         </form>
       </section>
       <section class="card">
@@ -470,17 +497,36 @@ function renderSettings() {
 
       </section>
     </div>`;
-  bind("#token-form", async e => {
-    e.preventDefault();
-    const form = e.currentTarget, submit = form.querySelector('button:not([type="button"])'), status = $("#token-feedback");
-    submit.disabled = true; status.textContent = "Проверяем подключение…";
+  async function checkToken(recheck) {
+    const controls = [...$("#token-form").querySelectorAll("button, input")];
+    const token = $("#token").value;
+    controls.forEach(node => { node.disabled = true; });
+    const check = api(recheck ? "/integrations/mapillary/recheck" : "/integrations/mapillary/validate",
+      { method: "POST", data: recheck ? undefined : { token } });
+    let pending;
+    const timer = setInterval(() => { pending ??= refreshMapillaryStatus().finally(() => { pending = null; }); }, 250);
+    let result;
     try {
-      await api("/integrations/mapillary/validate", { method: "POST", data: { token: $("#token").value } });
-      await refreshStatus(); render(); footer("Mapillary подключён");
-      $("#token").focus();
-    } catch (err) { status.textContent = err.message; }
-    finally { submit.disabled = false; }
+      result = await check;
+    } catch (err) {
+      footer(err.message);
+    } finally {
+      clearInterval(timer);
+      await pending;
+      await refreshMapillaryStatus();
+      controls.forEach(node => { node.disabled = false; });
+    }
+    if (result && state.page === "settings") {
+      renderSettings();
+      $("#token-feedback").textContent = result.image_count ? "Подключено" : "Подключено. В тестовой области снимков нет.";
+      $(recheck ? "#recheck-token" : "#token")?.focus();
+    }
+  }
+  bind("#token-form", e => {
+    e.preventDefault();
+    return checkToken(false);
   }, main, "submit");
+  bind("#recheck-token", () => checkToken(true));
   bind("#delete-token", async () => {
     if (!confirm("Удалить сохранённый токен Mapillary?")) return;
     try {
@@ -740,7 +786,7 @@ function renderInspector() {
   if (state.page === "map") { viewMapInspector(); return; }
   const s = state.status;
   const pairs = [["Хранилище", s ? "SQLite доступна" : "Связь не установлена"],
-    ["Mapillary", s?.mapillary_configured ? "Токен сохранён" : "Токен отсутствует"],
+    ["Mapillary", mapillaryLabel()],
     ["Среда ML", s?.ml_runtime ? "Доступна" : "Недоступна"], ["Модель", s?.model?.name || "Не подключена"]];
   inspector.innerHTML = state.page === "settings"
     ? panel("Состояние компонентов", "settings", details(pairs)) + panel("Источники данных", "layers",

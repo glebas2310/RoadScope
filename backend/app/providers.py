@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import os
 import re
 import socket
+import ssl
 import threading
 import time
 from datetime import datetime, timezone
@@ -18,6 +20,7 @@ USER_AGENT = "RoadScope/0.1 (interactive Windows GIS; OpenStreetMap data)"
 GEOCODER = os.environ.get("ROADSCOPE_GEOCODER", "https://nominatim.openstreetmap.org/search")
 OVERPASS = os.environ.get("ROADSCOPE_OVERPASS", "https://overpass-api.de/api/interpreter")
 GRAPH = "https://graph.mapillary.com"
+MAPILLARY_PROBE = {"fields": "id", "limit": 1, "bbox": "40.3970,56.1260,40.3980,56.1270"}
 MAPILLARY_FIELDS = ("id,geometry,computed_geometry,captured_at,compass_angle,"
                      "computed_compass_angle,sequence,creator,camera_type")
 LICENSE = "https://creativecommons.org/licenses/by-sa/4.0/"
@@ -39,6 +42,54 @@ class ProviderError(Exception):
         self.status = status
 
 
+class MapillaryError(ProviderError):
+    def __init__(self, state, message, status=502):
+        super().__init__(message, status)
+        self.state = state
+
+
+def mapillary_http_error(exc, token):
+    try:
+        error = json.loads(exc.read(8192)).get("error", {})
+        code = error.get("code")
+        message = error.get("message")
+    except (ValueError, OSError, AttributeError, TypeError):
+        code, message = None, None
+    if isinstance(message, str):
+        for secret in [token, *(part for part in token.split("|") if len(part) >= 8)]:
+            message = message.replace(secret, "[скрыто]")
+        message = re.sub(r"(?i)https?://\S+|(?:OAuth|Bearer)\s+\S+|MLY(?:\||%7c)\S+", "[скрыто]", message)
+        message = " ".join(message.split())[:240]
+    else:
+        message = "Сообщение API отсутствует"
+    status = exc.code
+    logging.getLogger("roadscope.mapillary").warning(
+        "Graph API HTTP %d code=%s message=%s", status, code if type(code) is int else "-", message)
+    if status == 401 or code == 190:
+        return MapillaryError("invalid", "Неверный токен Mapillary. Проверьте его или замените.", 401)
+    if status == 403 or code in (10, 200):
+        return MapillaryError("forbidden", "Нет доступа к API Mapillary для этого токена.", 403)
+    if status == 429 or code in (4, 17, 32, 613):
+        return MapillaryError("limited", "Mapillary ограничил запросы. Повторите позже.", 429)
+    if status == 400:
+        return MapillaryError("bad_request", "Mapillary отклонил параметры запроса (HTTP 400).", 400)
+    return MapillaryError("unavailable", f"API Mapillary временно недоступен (HTTP {status}).")
+
+
+def mapillary_network_error(exc):
+    reason = exc.reason if isinstance(exc, URLError) else exc
+    if isinstance(reason, ssl.SSLError):
+        detail = "Ошибка TLS. Проверьте системные сертификаты и дату Windows."
+    elif isinstance(reason, socket.gaierror):
+        detail = "Не удалось разрешить адрес graph.mapillary.com (DNS)."
+    elif isinstance(reason, TimeoutError):
+        detail = "Время ожидания ответа Mapillary истекло."
+    else:
+        detail = "Не удалось подключиться к graph.mapillary.com. Проверьте сеть и прокси."
+    logging.getLogger("roadscope.mapillary").warning("Graph API network: %s", detail)
+    return MapillaryError("network", detail, 503)
+
+
 class NoCredentialRedirect(HTTPRedirectHandler):
     def redirect_request(self, request, response, code, message, headers, address):
         return None
@@ -56,27 +107,39 @@ def request_json(service, url, params=None, *, form=None, token=None, timeout=15
     for attempt in range(2):
         try:
             with open_request(request, timeout=timeout) as response:
-                return json.loads(response.read(24_000_000))
+                result = json.loads(response.read(24_000_000))
+                if token:
+                    logging.getLogger("roadscope.mapillary").info("Graph API HTTP %d", response.status)
+                return result
         except HTTPError as exc:
-            status = exc.code
-            graph_code = None
-            if token and status == 400:
-                try:
-                    graph_code = json.loads(exc.read(8192)).get("error", {}).get("code")
-                except (ValueError, TypeError, AttributeError):
-                    pass
-            if token and (status in (401, 403) or graph_code == 190):
-                raise ProviderError(f"{service} отклонил токен. Проверьте его в настройках.", 401) from None
-            if status == 429 or graph_code == 4:
-                raise ProviderError(f"{service} ограничил запросы. Повторите позже.", 429) from None
-            if status < 500 or attempt or service != "Mapillary":
-                raise ProviderError(f"{service} ответил с ошибкой HTTP {status}.") from None
-        except (URLError, TimeoutError, socket.timeout, OSError):
+            try:
+                if token:
+                    failure = mapillary_http_error(exc, token)
+                    if exc.code < 500 or attempt or failure.state != "unavailable":
+                        raise failure from None
+                elif exc.code == 429:
+                    raise ProviderError(f"{service} ограничил запросы. Повторите позже.", 429) from None
+                else:
+                    raise ProviderError(f"{service} ответил с ошибкой HTTP {exc.code}.") from None
+            finally:
+                exc.close()
+        except (URLError, OSError) as exc:
+            if token:
+                raise mapillary_network_error(exc) from None
             raise ProviderError(f"{service} недоступен. Проверьте интернет и повторите запрос.", 503) from None
         except (ValueError, UnicodeError):
+            if token:
+                raise MapillaryError("unavailable", "Mapillary вернул некорректный ответ.") from None
             raise ProviderError(f"{service} вернул некорректный ответ.") from None
         time.sleep(1)
     raise ProviderError(f"{service} недоступен.")
+
+
+def mapillary_probe(token):
+    result = request_json("Mapillary", GRAPH + "/images", MAPILLARY_PROBE, token=token)
+    if not isinstance(result, dict) or not isinstance(result.get("data"), list):
+        raise MapillaryError("unavailable", "Mapillary не вернул список снимков.")
+    return len(result["data"])
 
 
 def search_places(query):
@@ -182,7 +245,7 @@ def mapillary_list(token, ring, limit=200, start=None, end=None):
         request = {**params, "limit": budget, "bbox": ",".join(f"{value:.8f}" for value in box)}
         result = request_json("Mapillary", GRAPH + "/images", request, token=token)
         if not isinstance(result, dict) or not isinstance(result.get("data"), list):
-            raise ProviderError("Mapillary не вернул список снимков.")
+            raise MapillaryError("unavailable", "Mapillary не вернул список снимков.")
         limited |= len(result["data"]) >= budget
         for item in result["data"][:budget]:
             if not isinstance(item, dict):

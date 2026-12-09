@@ -94,7 +94,45 @@ async function run(extraEnv, check) {
   }
 }
 
+async function publicMapillaryToken() {
+  // Meta intentionally ships this client test token as the CLI default.
+  const source = await fetch("https://raw.githubusercontent.com/mapillary/mapillary_tools/664e42bf9998f4db66a7fab66db4c0c6c2fdcd91/mapillary_tools/api_v4.py",
+    { signal: AbortSignal.timeout(15000) });
+  if (!source.ok) throw new Error("Could not load the upstream public Mapillary test token.");
+  const token = (await source.text()).match(/"MAPILLARY_CLIENT_TOKEN"\s*,\s*"(MLY\|[\w|.-]+)"/)?.[1];
+  if (!token) throw new Error("The upstream Mapillary test token was not found.");
+  return token;
+}
+
+async function openSettings(window) {
+  await window.waitForURL("http://tauri.localhost/index.html", { timeout: 45000 });
+  await window.getByText("Локальная база", { exact: true }).waitFor({ timeout: 10000 });
+  await window.getByRole("button", { name: "Настройки", exact: true }).click();
+}
+
+async function verifyMapillaryImages(window) {
+  return await window.evaluate(async () => {
+    const { api } = await import("/client.js");
+    const area = await api("/areas", {
+      method: "POST", data: { name: "Mapillary CI", kind: "radius", center: [-73.9855, 40.758], radius: 250 },
+    });
+    const { images } = await api("/mapillary/images?area_id=" + area.id);
+    if (!images.length) throw new Error("Mapillary returned no geolocated images for the NYC CI area.");
+    const shot = await api("/mapillary/images/" + images[0].id);
+    if (!shot.thumbnail) throw new Error("Mapillary did not return an image URL.");
+    await new Promise((resolve, reject) => {
+      const img = new Image();
+      const timeout = setTimeout(() => reject(new Error("Mapillary image timed out.")), 15000);
+      img.onload = () => { clearTimeout(timeout); resolve(); };
+      img.onerror = () => { clearTimeout(timeout); reject(new Error("Mapillary image failed to load.")); };
+      img.src = shot.thumbnail;
+    });
+    return images.length;
+  });
+}
+
 try {
+  const liveToken = process.env.ROADSCOPE_MAPILLARY_LIVE === "1" ? await publicMapillaryToken() : null;
   let backend;
   await run({}, async window => {
     await window.waitForURL("http://tauri.localhost/index.html", { timeout: 45000 });
@@ -118,9 +156,38 @@ try {
       await window.setViewportSize({ width, height });
       await window.screenshot({ path: join(workingDir, "RoadScope-" + width + "x" + height + ".png") });
     }
+    if (liveToken) {
+      await openSettings(window);
+      await window.locator("#mapillary-source-status").filter({ hasText: /Токен не установлен/ }).waitFor({ timeout: 10000 });
+      const field = window.getByLabel("Mapillary Access Token");
+      await field.evaluate((input, token) => { input.value = token; }, liveToken);
+      await window.getByRole("button", { name: "Проверить и сохранить" }).click();
+      await window.locator("#token-feedback").filter({ hasText: /Подключено/ }).waitFor({ timeout: 40000 });
+      await window.locator("#mapillary-source-status").filter({ hasText: /Подключено/ }).waitFor();
+      await window.locator("#inspector").getByText("Подключено", { exact: true }).waitFor();
+      const count = await verifyMapillaryImages(window);
+      const encrypted = await readFile(join(data, "mapillary.secret"));
+      assert.ok(!encrypted.includes(Buffer.from(liveToken)), "Stored Mapillary token was plaintext");
+      for (const [width, height] of [[1366, 768], [1920, 1080]]) {
+        await window.setViewportSize({ width, height });
+        await window.screenshot({ path: join(workingDir, "RoadScope-Mapillary-" + width + "x" + height + ".png") });
+      }
+      console.log("Mapillary Graph API: token saved, real geolocated images received (" + count + "), thumbnail loaded in WebView2");
+    }
   });
   const response = await fetch(backend + "/api/v1/health", { signal: AbortSignal.timeout(3000) }).catch(() => null);
   assert.equal(response, null, "Backend was still listening after the app closed");
+
+  if (liveToken) {
+    await run({}, async window => {
+      await openSettings(window);
+      await window.locator("#token-feedback").filter({ hasText: /Токен сохранён/ }).waitFor({ timeout: 10000 });
+      await window.getByRole("button", { name: "Проверить сохранённый токен" }).click();
+      await window.locator("#token-feedback").filter({ hasText: /Подключено/ }).waitFor({ timeout: 40000 });
+    });
+    assert.ok(!(await readFile(join(data, "startup.log"), "utf8")).includes(liveToken), "Mapillary token leaked to startup.log");
+    console.log("Mapillary DPAPI: token read and checked again after a full application restart");
+  }
 
   await run({ ROADSCOPE_PYTHON: join(workingDir, "missing.exe") }, async window => {
     await window.getByRole("alert").filter({ hasText: "Не удалось запустить локальный сервис" }).waitFor({ timeout: 15000 });
