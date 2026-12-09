@@ -7,8 +7,6 @@ import logging
 import mimetypes
 import os
 import secrets
-import subprocess
-import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -21,6 +19,7 @@ from .providers import OSM_IMPORT_LIMIT, ProviderError
 
 DEFAULT_UI = Path(__file__).resolve().parents[2] / "desktop" / "ui"
 PREFIX = "/api/v1/"
+DESKTOP_ORIGIN = "http://tauri.localhost"
 CSP = ("default-src 'self'; script-src 'self'; style-src 'self'; "
        "img-src 'self' https: blob: data:; connect-src 'self' https:; "
        "frame-ancestors 'none'; object-src 'none'; base-uri 'none'; form-action 'none'")
@@ -30,7 +29,7 @@ class Server(ThreadingHTTPServer):
     def __init__(self, directory, frontend):
         super().__init__(("127.0.0.1", 0), Handler)
         self.api = API(directory)
-        self.frontend = frontend.resolve()
+        self.frontend = frontend.resolve() if frontend is not None else None
         self.token = secrets.token_urlsafe(32)
         self.origin = f"http://127.0.0.1:{self.server_port}"
 
@@ -54,6 +53,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Content-Security-Policy", CSP)
         self.send_header("Referrer-Policy", "strict-origin-when-cross-origin")
+        self.desktop_headers()
         if filename:
             self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
         self.end_headers()
@@ -63,12 +63,30 @@ class Handler(BaseHTTPRequestHandler):
     def json(self, status, value):
         self.respond(status, encode(value).encode("utf-8"))
 
+    def desktop_headers(self):
+        if self.server.frontend is None and self.headers.get("Origin") == DESKTOP_ORIGIN:
+            self.send_header("Access-Control-Allow-Origin", DESKTOP_ORIGIN)
+            self.send_header("Vary", "Origin")
+
+    def do_OPTIONS(self):
+        if (self.server.frontend is not None or self.headers.get("Origin") != DESKTOP_ORIGIN
+                or self.headers.get("Host") != f"127.0.0.1:{self.server.server_port}"
+                or not self.path.startswith(PREFIX)):
+            return self.json(403, {"detail": "Недопустимый источник запроса."})
+        self.send_response(204)
+        self.desktop_headers()
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE")
+        self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type")
+        self.end_headers()
+
     def handle_request(self):
         server = self.server
         if self.headers.get("Host") != f"127.0.0.1:{server.server_port}":
             return self.json(403, {"detail": "Недопустимый адрес запроса."})
         url = urlsplit(self.path)
         if not url.path.startswith(PREFIX):
+            if server.frontend is None:
+                return self.json(404, {"detail": "Ресурс не найден."})
             if self.command not in ("GET", "HEAD"):
                 return self.json(405, {"detail": "Метод недоступен."})
             target = (server.frontend / (url.path.lstrip("/") or "index.html")).resolve()
@@ -77,7 +95,9 @@ class Handler(BaseHTTPRequestHandler):
             return self.respond(200, target.read_bytes(), mimetypes.guess_type(target.name)[0] or "application/octet-stream")
         origin = self.headers.get("Origin")
         auth = self.headers.get("Authorization", "")
-        if origin and origin != server.origin or not hmac.compare_digest(auth.encode(), f"Bearer {server.token}".encode()):
+        allowed_origin = DESKTOP_ORIGIN if server.frontend is None else server.origin
+        if (origin and origin != allowed_origin
+                or not hmac.compare_digest(auth.encode(), f"Bearer {server.token}".encode())):
             return self.json(401, {"detail": "Откройте приложение через RoadScope."})
         endpoint = url.path[len(PREFIX):].strip("/").split("/")
         if self.command == "GET" and len(endpoint) == 3 and endpoint[0] == "analyses" and endpoint[2] == "events":
@@ -105,6 +125,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
         self.send_header("Cache-Control", "no-store")
+        self.desktop_headers()
         self.end_headers()
         previous = None
         for _ in range(120):
@@ -159,39 +180,19 @@ def lock_directory(directory):
     return stream
 
 
-def edge_window(server, directory):
-    edge = Path(os.environ.get("ProgramFiles(x86)", "")) / "Microsoft" / "Edge" / "Application" / "msedge.exe"
-    if not edge.is_file():
-        raise SystemExit("Microsoft Edge не найден. Запустите RoadScope без --desktop.")
-    return subprocess.Popen([str(edge), f"--app={server.url()}", "--no-first-run", "--disable-background-mode",
-                             f"--user-data-dir={directory / 'edge-profile'}", "--window-size=1366,768"])
-
-
 def main():
     parser = argparse.ArgumentParser(description="RoadScope local backend")
     data = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "RoadScope"
     parser.add_argument("--data", type=Path, default=data)
     parser.add_argument("--ui", type=Path, default=DEFAULT_UI)
-    parser.add_argument("--desktop", action="store_true")
+    parser.add_argument("--sidecar", action="store_true")
     options = parser.parse_args()
-    with lock_directory(options.data), Server(options.data, options.ui) as server:
-        if options.desktop:
-            child = edge_window(server, options.data.resolve())
-            thread = threading.Thread(target=server.serve_forever, daemon=True)
-            thread.start()
-            try:
-                if child.wait():
-                    raise SystemExit("Microsoft Edge завершился с ошибкой. Проверьте запуск браузера.")
-            except KeyboardInterrupt:
-                child.terminate()
-            finally:
-                server.shutdown()
-        else:
-            print(encode({"url": server.url()}), flush=True)
-            try:
-                server.serve_forever()
-            except KeyboardInterrupt:
-                pass
+    with lock_directory(options.data), Server(options.data, None if options.sidecar else options.ui) as server:
+        print(encode({"url": server.url()}), flush=True)
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
 
 
 if __name__ == "__main__":

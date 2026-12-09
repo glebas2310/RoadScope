@@ -7,7 +7,7 @@ from unittest.mock import patch
 from backend.app.geo import area_geometry, clip_line, match_road, parse_roads
 from backend.app.database import now
 from backend.app.providers import mapillary_list, mapillary_metadata
-from backend.app.server import DEFAULT_UI, Server
+from backend.app.server import DEFAULT_UI, DESKTOP_ORIGIN, Server
 from backend.app.settings import TokenStore
 from backend.tests.http_transport import request
 
@@ -96,6 +96,23 @@ class RuntimeTests(unittest.TestCase):
             status, _, payload = request(server, "GET", route, headers)
             self.assertEqual((status, payload), (200, b'{"status":"ok"}'))
             self.assertEqual(request(server, "GET", route, {**headers, "Origin": "https://example.test"})[0], 401)
+
+    def test_desktop_sidecar_serves_authenticated_api_to_tauri(self):
+        with tempfile.TemporaryDirectory() as temp, Server(Path(temp), None) as server:
+            route = "/api/v1/health"
+            origin = {"Origin": DESKTOP_ORIGIN}
+            status, headers, _ = request(server, "OPTIONS", route, origin)
+            self.assertEqual(status, 204)
+            self.assertEqual(headers["Access-Control-Allow-Origin"], DESKTOP_ORIGIN)
+            self.assertEqual(request(server, "GET", route, origin)[0], 401)
+            auth = {"Authorization": f"Bearer {server.token}"}
+            status, headers, payload = request(server, "GET", route, {**auth, **origin})
+            self.assertEqual((status, payload), (200, b'{"status":"ok"}'))
+            self.assertEqual(headers["Access-Control-Allow-Origin"], DESKTOP_ORIGIN)
+            status, headers, _ = request(server, "GET", route, {**auth, "Origin": "https://example.test"})
+            self.assertEqual(status, 401)
+            self.assertNotIn("Access-Control-Allow-Origin", headers)
+            self.assertEqual(request(server, "GET", "/index.html")[0], 404)
 
     def test_saved_area_survives_restart(self):
         with tempfile.TemporaryDirectory() as temp:

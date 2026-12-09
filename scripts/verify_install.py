@@ -3,8 +3,9 @@
 from pathlib import Path
 import tempfile
 
-from backend.app.server import DEFAULT_UI, Server
+from backend.app.server import Server
 from backend.app.ml import Detector
+import numpy as np
 
 
 def main():
@@ -12,13 +13,12 @@ def main():
 
     create_default_context()
     with tempfile.TemporaryDirectory(prefix="RoadScope-check-") as directory:
-        with Server(Path(directory), DEFAULT_UI) as service:
-            if not (service.frontend / "index.html").is_file():
-                raise RuntimeError("Missing RoadScope interface")
+        with Server(Path(directory), None) as service:
             status = service.api.dispatch("GET", ["health"], {}, {})
             if status["status"] != "ok":
                 raise RuntimeError("RoadScope backend is unavailable")
             detector = Detector()
+            detector.predict(np.full((320, 480, 3), 128, dtype=np.uint8))
             with service.api.db.connect() as db:
                 if db.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
                     raise RuntimeError("RoadScope database initialization failed")

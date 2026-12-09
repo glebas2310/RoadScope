@@ -1,7 +1,6 @@
 param(
     [string]$Python,
-    [string]$Data = (Join-Path $PSScriptRoot '.work\data'),
-    [switch]$Browser
+    [string]$Data = (Join-Path $PSScriptRoot '.work\data')
 )
 $ErrorActionPreference = 'Stop'
 if (-not $Python) {
@@ -24,7 +23,6 @@ $env:YOLO_CONFIG_DIR = Join-Path $dataPath 'ultralytics'
 Push-Location $PSScriptRoot
 try {
     $appArgs = @('-m', 'backend.app.server', '--data', $dataPath)
-    if (-not $Browser) { $appArgs += '--desktop' }
     & $source @appArgs
     if ($LASTEXITCODE) { throw "RoadScope завершился с кодом $LASTEXITCODE." }
 } finally {

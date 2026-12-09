@@ -3,6 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
   <title>RoadScope</title>
   <link rel="stylesheet" href="./style.css">
   <script type="module" src="./startup.js"></script>
@@ -12,6 +13,10 @@
     <section class="card">
       <h1>RoadScope</h1>
       <p role="status" id="startup-status">Запускается локальный сервис…</p>
+      <div id="startup-diagnostics" hidden>
+        <p>Закройте RoadScope и откройте снова. Если ошибка повторится, проверьте журнал запуска.</p>
+        <p class="meta" id="startup-log"></p>
+      </div>
     </section>
   </main>
 </body>
