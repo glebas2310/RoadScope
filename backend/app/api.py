@@ -8,12 +8,13 @@ import threading
 import time
 from datetime import date
 
+from .area_analysis import discover_images
 from .database import Database, decode_row, encode, now, uid
 from .geo import area_geometry
 from .jobs import JobManager, TERMINAL, upload_id
 from .model_config import WEIGHTS, model_record
 from .providers import (
-    OSM_IMPORT_LIMIT, MapillaryError, ProviderError, mapillary_image, mapillary_list,
+    OSM_IMPORT_LIMIT, MapillaryError, ProviderError, mapillary_image,
     mapillary_probe, parse_road_export, road_network, search_places,
 )
 from .results import export_csv, export_geojson, summary
@@ -93,6 +94,16 @@ class API:
         runtime = all(importlib.util.find_spec(x) for x in ("torch", "cv2", "PIL", "numpy", "ultralytics"))
         return model_record() if runtime and WEIGHTS.is_file() else None, runtime
 
+    def load_roads(self, area):
+        geometry = area["geometry"]
+        key = hashlib.sha256(encode(geometry).encode()).hexdigest()
+        roads = self.cached(f"roads:{key}", 86400, lambda: road_network(geometry["coordinates"][0]))
+        self.db.save_roads(area["id"], roads)
+        return roads
+
+    def survey_roads(self, area):
+        return self.db.roads(area["id"]) or self.load_roads(area)
+
     def dispatch(self, method, endpoint, query, body):
         match method, endpoint:
             case "GET", ["health"]:
@@ -101,7 +112,7 @@ class API:
                 model, runtime = self.model_status()
                 mapillary = self.mapillary_status
                 return {"database": "ok", "mapillary_configured": mapillary["configured"], "mapillary": mapillary,
-                        "mapillary_inference": False, "ml_runtime": runtime, "model": model,
+                        "mapillary_inference": bool(model), "ml_runtime": runtime, "model": model,
                         "model_config": model or model_record(),
                         "road_import_limit": OSM_IMPORT_LIMIT,
                         "model_missing": not WEIGHTS.is_file(),
@@ -136,7 +147,7 @@ class API:
                 end = date.fromisoformat(query["to"]).isoformat() if query.get("to") else None
                 if start and end and start > end:
                     raise ValueError("Начальная дата позже конечной.")
-                result = self.mapillary_request(lambda token: mapillary_list(token, ring, start=start, end=end))
+                result = self.mapillary_request(lambda token: discover_images(token, ring, start=start, end=end))
                 with self.db.connect() as db:
                     db.executemany("INSERT OR REPLACE INTO mapillary_images VALUES (?,?,?)",
                                    ((image["id"], encode(image), now()) for image in result["images"]))
@@ -162,11 +173,7 @@ class API:
                     db.execute("DELETE FROM areas WHERE id=?", (ident,))
                 return {"deleted": True}
             case "POST", ["areas", ident, "roads"]:
-                geometry = self.area(ident)["geometry"]
-                key = hashlib.sha256(encode(geometry).encode()).hexdigest()
-                roads = self.cached(f"roads:{key}", 86400, lambda: road_network(geometry["coordinates"][0]))
-                self.db.save_roads(ident, roads)
-                return roads
+                return self.load_roads(self.area(ident))
             case "POST", ["areas", ident, "roads", "import"]:
                 geometry = self.area(ident)["geometry"]
                 try:
@@ -208,6 +215,13 @@ class API:
                 return file.read_bytes(), "image/jpeg", None
             case "POST", ["analyses"]:
                 ident = self.jobs.start(body)
+                return self.run(ident)
+            case "POST", ["analyses", "territory"]:
+                area = self.area(body.get("area_id"))
+                model, _ = self.model_status()
+                if not model:
+                    raise ProviderError("Для обследования требуется модель samdutse.pt.", 409)
+                ident = self.jobs.start({"area_id": area["id"]}, remote=(self.token(), self.survey_roads))
                 return self.run(ident)
             case "GET", ["analyses"]:
                 with self.db.connect() as db:

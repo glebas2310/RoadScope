@@ -50,6 +50,9 @@ export const distance = value => value == null ? "Нет данных" : value <
 export const time = value => value ? new Date(value).toLocaleString("ru-RU", { dateStyle: "medium", timeStyle: "short" }) : "Неизвестно";
 export const percent = value => value == null ? "Нет данных" : `${number(value * 100)}%`;
 export const statuses = {
+  LOADING_ROADS: "Загрузка дорог OpenStreetMap", DISCOVERING: "Поиск снимков Mapillary",
+  SELECTING: "Отбор кадров по дорожной сети", DOWNLOADING: "Загрузка снимка",
+  LOADING_MODEL: "Подготовка модели",
   PENDING: "В очереди", PREPROCESSING: "Подготовка снимка", INFERENCE: "Распознавание",
   GEO_MATCHING: "Привязка к дороге", AGGREGATING: "Подведение итогов", COMPLETED: "Завершено",
   FAILED: "Ошибка", CANCELLED: "Отменено", REJECTED: "Исключён",

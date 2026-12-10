@@ -131,6 +131,35 @@ async function verifyMapillaryImages(window) {
   });
 }
 
+async function verifyTerritory(window) {
+  await window.reload();
+  await window.getByText("Локальная база", { exact: true }).waitFor({ timeout: 15000 });
+  await window.getByRole("button", { name: "Mapillary CI", exact: true }).click();
+  await window.getByRole("button", { name: "Анализировать территорию" }).click();
+  const result = await window.evaluate(async () => {
+    const { api } = await import("/client.js");
+    for (let attempt = 0; attempt < 150; attempt++) {
+      const [run] = await api("/analyses");
+      if (run?.source === "mapillary" && ["COMPLETED", "FAILED", "CANCELLED"].includes(run.status)) {
+        if (run.status !== "COMPLETED") throw new Error("Territory run: " + run.error_message);
+        const report = await api("/analyses/" + run.id + "/summary");
+        if (!report.valid_images || !report.observed_length_m || !report.capture_dates.length)
+          throw new Error("Territory run had no usable, geolocated and dated frames.");
+        return { count: report.valid_images, coverage: report.coverage };
+      }
+      await new Promise(resolve => setTimeout(resolve, 1000));
+    }
+    throw new Error("Territory run did not complete in 150 seconds.");
+  });
+  await window.getByRole("button", { name: "Все результаты" }).click({ timeout: 15000 });
+  await window.getByRole("heading", { name: "Результаты обследования" }).waitFor({ timeout: 15000 });
+  for (const [width, height] of [[1366, 768], [1920, 1080]]) {
+    await window.setViewportSize({ width, height });
+    await window.screenshot({ path: join(workingDir, "RoadScope-territory-" + width + "x" + height + ".png") });
+  }
+  console.log("Live territory survey verified: " + result.count + " frames, estimated road coverage=" + result.coverage);
+}
+
 try {
   const liveToken = process.env.ROADSCOPE_MAPILLARY_LIVE === "1" ? await publicMapillaryToken() : null;
   let backend;
@@ -173,6 +202,7 @@ try {
         await window.screenshot({ path: join(workingDir, "RoadScope-Mapillary-" + width + "x" + height + ".png") });
       }
       console.log("Mapillary Graph API: token saved, real geolocated images received (" + count + "), thumbnail loaded in WebView2");
+      await verifyTerritory(window);
     }
   });
   const response = await fetch(backend + "/api/v1/health", { signal: AbortSignal.timeout(3000) }).catch(() => null);

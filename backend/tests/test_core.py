@@ -126,7 +126,7 @@ class RuntimeTests(unittest.TestCase):
                 self.assertEqual(saved[0]["name"], "Владимир")
                 with restarted.api.db.connect() as conn:
                     self.assertEqual(conn.execute("PRAGMA foreign_key_check").fetchall(), [])
-                    self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 2)
+                    self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 3)
 
     def test_spatial_index_only_checks_segments_in_analysis_snapshot(self):
         with tempfile.TemporaryDirectory() as temp, Server(Path(temp), DEFAULT_UI) as server:

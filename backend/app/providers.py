@@ -19,6 +19,7 @@ from .geo import bounds, contains, parse_roads, point
 USER_AGENT = "RoadScope/0.1 (interactive Windows GIS; OpenStreetMap data)"
 GEOCODER = os.environ.get("ROADSCOPE_GEOCODER", "https://nominatim.openstreetmap.org/search")
 OVERPASS = os.environ.get("ROADSCOPE_OVERPASS", "https://overpass-api.de/api/interpreter")
+OVERPASS_FALLBACK = "https://overpass.private.coffee/api/interpreter"
 GRAPH = "https://graph.mapillary.com"
 MAPILLARY_PROBE = {"fields": "id", "limit": 1, "bbox": "40.3970,56.1260,40.3980,56.1270"}
 MAPILLARY_FIELDS = ("id,geometry,computed_geometry,captured_at,compass_angle,"
@@ -76,16 +77,16 @@ def mapillary_http_error(exc, token):
     return MapillaryError("unavailable", f"API Mapillary временно недоступен (HTTP {status}).")
 
 
-def mapillary_network_error(exc):
+def mapillary_network_error(exc, host="graph.mapillary.com"):
     reason = exc.reason if isinstance(exc, URLError) else exc
     if isinstance(reason, ssl.SSLError):
         detail = "Ошибка TLS. Проверьте системные сертификаты и дату Windows."
     elif isinstance(reason, socket.gaierror):
-        detail = "Не удалось разрешить адрес graph.mapillary.com (DNS)."
+        detail = f"Не удалось разрешить адрес {host} (DNS)."
     elif isinstance(reason, TimeoutError):
         detail = "Время ожидания ответа Mapillary истекло."
     else:
-        detail = "Не удалось подключиться к graph.mapillary.com. Проверьте сеть и прокси."
+        detail = f"Не удалось подключиться к {host}. Проверьте сеть и прокси."
     logging.getLogger("roadscope.mapillary").warning("Graph API network: %s", detail)
     return MapillaryError("network", detail, 503)
 
@@ -120,12 +121,18 @@ def request_json(service, url, params=None, *, form=None, token=None, timeout=15
                 elif exc.code == 429:
                     raise ProviderError(f"{service} ограничил запросы. Повторите позже.", 429) from None
                 else:
-                    raise ProviderError(f"{service} ответил с ошибкой HTTP {exc.code}.") from None
+                    raise ProviderError(f"{service} ответил с ошибкой HTTP {exc.code}.", exc.code) from None
             finally:
                 exc.close()
         except (URLError, OSError) as exc:
             if token:
                 raise mapillary_network_error(exc) from None
+            reason = exc.reason if isinstance(exc, URLError) else exc
+            host = urlparse(url).hostname
+            for kind, detail in ((socket.gaierror, "ошибка DNS"), (ssl.SSLError, "ошибка TLS"),
+                                 (TimeoutError, "истекло время ожидания")):
+                if isinstance(reason, kind):
+                    raise ProviderError(f"{service} ({host}): {detail}.", 503) from None
             raise ProviderError(f"{service} недоступен. Проверьте интернет и повторите запрос.", 503) from None
         except (ValueError, UnicodeError):
             if token:
@@ -160,11 +167,20 @@ def road_network(ring):
     west, south, east, north = bounds(ring)
     types = "|".join(sorted(OSM_ROAD_TYPES))
     query = f'[out:json][timeout:25];way["highway"~"^({types})$"]({south:.7f},{west:.7f},{north:.7f},{east:.7f});out geom;'
-    result = request_json("Дорожная сеть OpenStreetMap", OVERPASS, form={"data": query}, timeout=32)
-    try:
-        return parse_road_export(result, ring)
-    except ValueError as exc:
-        raise ProviderError(str(exc)) from None
+    failures = []
+    endpoints = (OVERPASS,) if "ROADSCOPE_OVERPASS" in os.environ else (OVERPASS, OVERPASS_FALLBACK)
+    for endpoint in endpoints:
+        host = urlparse(endpoint).hostname
+        try:
+            result = request_json("Overpass", endpoint, {"data": query}, timeout=30)
+            return parse_road_export(result, ring)
+        except ValueError as exc:
+            failures.append(f"{host}: {exc}")
+        except ProviderError as exc:
+            if exc.status in (400, 401, 403, 429):
+                raise ProviderError(f"{host}: {exc}", exc.status) from None
+            failures.append(f"{host}: {exc}")
+    raise ProviderError("Дорожная сеть OpenStreetMap недоступна. " + " ".join(failures), 503)
 
 
 def parse_road_export(result, ring):
@@ -227,7 +243,7 @@ def mapillary_boxes(ring):
     return [(west, south + height * i / parts, east, south + height * (i + 1) / parts) for i in range(parts)]
 
 
-def mapillary_list(token, ring, limit=200, start=None, end=None):
+def mapillary_list(token, ring, limit=2000, start=None, end=None):
     boxes = mapillary_boxes(ring)
     params = {"fields": MAPILLARY_FIELDS}
     if start:

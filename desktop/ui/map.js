@@ -245,7 +245,8 @@ export class MapView {
     if (this.layers.roads) {
       for (const road of this.scene.roads ?? []) {
         if (road.id === this.scene.roadId) this.line(road.coordinates, null, "#b3d9ff", 7);
-        this.line(road.coordinates, null, road.valid_image_count ? "#88c7f3" : "#a0acba", 3, road.valid_image_count ? [] : [6, 4]);
+        const color = !road.valid_image_count ? "#a0acba" : road.observation_count ? "#f5cd7c" : "#88c7f3";
+        this.line(road.coordinates, null, color, 3, road.valid_image_count ? [] : [6, 4]);
       }
     }
     if (this.layers.images) {

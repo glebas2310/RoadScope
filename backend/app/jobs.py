@@ -1,14 +1,18 @@
 from __future__ import annotations
 
 import logging
+from io import BytesIO
 import threading
 import time
 from pathlib import Path
 from uuid import UUID
 
 from .database import encode, now, uid
+from .area_analysis import discover_images, download_frame, select_frames
 from .geo import contains, match_road
 from .ml import Detector, prepare_image
+from .model_config import model_record
+from .providers import ProviderError
 
 IMAGE_LIMIT = 18_000_000
 MAX_IMAGES = 80
@@ -47,12 +51,12 @@ class JobManager:
             (self.uploads / ident).write_bytes(data)
         return ident
 
-    def start(self, body):
+    def start(self, body, *, remote=None):
         entries = body.get("images")
-        if not isinstance(entries, list) or not 1 <= len(entries) <= MAX_IMAGES:
+        if remote is None and (not isinstance(entries, list) or not 1 <= len(entries) <= MAX_IMAGES):
             raise ValueError(f"Выберите от 1 до {MAX_IMAGES} снимков.")
         items = []
-        for item in entries:
+        for item in entries or []:
             ident = upload_id(item.get("id"))
             name = str(item.get("name") or "Снимок").replace("\\", "/").rsplit("/", 1)[-1][:180]
             items.append((ident, name))
@@ -67,10 +71,10 @@ class JobManager:
             area = self.db.area(area_id) if area_id else None
             if area_id and not area:
                 raise ValueError("Сохранённая территория не найдена.")
-            if self.detector is None:
+            if remote is None and self.detector is None:
                 self.detector = Detector()
-            model = self.detector.record()
-            roads = self.db.roads(area_id) if area else []
+            model = self.detector.record() if self.detector else model_record()
+            roads = self.db.roads(area_id) if area and remote is None else []
             ident = uid()
             with self.db.connect() as db:
                 db.execute("UPDATE model_registry SET active=0 WHERE active=1 AND id<>?", (model["id"],))
@@ -83,16 +87,17 @@ class JobManager:
                 )
                 db.execute(
                     """INSERT INTO analysis_runs
-                       (id, area_id, area_name, area_geojson, model_id, model_snapshot, status, started_at, total_images)
-                       VALUES (?, ?, ?, ?, ?, ?, 'PENDING', ?, ?)""",
+                       (id, area_id, area_name, area_geojson, model_id, model_snapshot, status, started_at, total_images, source)
+                       VALUES (?, ?, ?, ?, ?, ?, 'PENDING', ?, ?, ?)""",
                     (ident, area_id, area["name"] if area else None, encode(area["geometry"]) if area else None,
-                     model["id"], encode({k: v for k, v in model.items() if k != "weights_path"}), now(), len(items)),
+                     model["id"], encode({k: v for k, v in model.items() if k != "weights_path"}), now(), len(items),
+                     "mapillary" if remote else "local"),
                 )
                 db.executemany("INSERT INTO analysis_segments VALUES (?,?)", ((ident, road["id"]) for road in roads))
             cancel = threading.Event()
             self.jobs[ident] = cancel
             self.running = ident
-            worker = threading.Thread(target=self.process, args=(ident, items, area, cancel), daemon=True)
+            worker = threading.Thread(target=self.process, args=(ident, items, area, cancel, remote), daemon=True)
             worker.start()
         return ident
 
@@ -104,18 +109,51 @@ class JobManager:
             event.set()
             return True
 
-    def update(self, ident, status, error=None):
+    def update(self, ident, status, error=None, detail=None):
         with self.db.connect() as db:
-            db.execute("UPDATE analysis_runs SET status=?, finished_at=?, error_message=? WHERE id=?",
-                       (status, now() if status in TERMINAL else None, error, ident))
+            db.execute("UPDATE analysis_runs SET status=?, finished_at=?, error_message=?, stage_detail=? WHERE id=?",
+                       (status, now() if status in TERMINAL else None, error, detail, ident))
 
-    def process(self, ident, items, area, cancel):
+    def area_items(self, ident, area, cancel, remote):
+        token, load_roads = remote
+        self.update(ident, "LOADING_ROADS")
+        roads = load_roads(area)
+        if cancel.is_set():
+            return []
+        if not roads:
+            raise ValueError("В границах территории не найдено автомобильных дорог.")
+        with self.db.connect() as db:
+            db.executemany("INSERT INTO analysis_segments VALUES (?,?)", ((ident, road["id"]) for road in roads))
+        self.update(ident, "DISCOVERING")
+        ring = area["geometry"]["coordinates"][0]
+        found = discover_images(token, ring, cancel, lambda index, count: self.update(
+            ident, "DISCOVERING", detail=f"Проверено тайлов Mapillary: {index} из {count}"))
+        if cancel.is_set():
+            return []
+        self.update(ident, "SELECTING", detail=f"Найдено снимков: {len(found['images'])}")
+        chosen, limited = select_frames(found["images"], lambda camera: self.db.nearby_roads(ident, camera), cancel)
+        if not chosen and not cancel.is_set():
+            raise ValueError("Mapillary не вернул подходящие снимки с надёжной привязкой к дорогам.")
+        with self.db.connect() as db:
+            db.execute("UPDATE analysis_runs SET total_images=?, coverage_limited=? WHERE id=?",
+                       (len(chosen), int(found["limited"] or limited), ident))
+        return [(candidate, f"Mapillary {candidate['id']}") for candidate in chosen]
+
+    def process(self, ident, items, area, cancel, remote=None):
         final = "FAILED"
         error = "Анализ прервался. Проверьте модель и исходные файлы."
         try:
             if cancel.is_set():
                 final, error = "CANCELLED", None
                 return
+            if remote:
+                items = self.area_items(ident, area, cancel, remote)
+            if cancel.is_set():
+                final, error = "CANCELLED", None
+                return
+            if self.detector is None:
+                self.update(ident, "LOADING_MODEL")
+                self.detector = Detector()
             detector = self.detector
             for upload, name in items:
                 if cancel.is_set():
@@ -123,9 +161,20 @@ class JobManager:
                 self.update(ident, "PREPROCESSING")
                 status, reason, image, road_id, confidence = "FAILED", None, None, None, None
                 detections = []
+                source_metadata = None
                 image_id = uid()
                 try:
-                    image = prepare_image(self.uploads / upload)
+                    if remote:
+                        self.update(ident, "DOWNLOADING")
+                        content, source_metadata = download_frame(remote[0], upload, IMAGE_LIMIT)
+                        if cancel.is_set():
+                            break
+                        self.update(ident, "PREPROCESSING")
+                        image = prepare_image(BytesIO(content))
+                        image.camera, image.heading = upload["camera"], upload["heading"]
+                        image.captured_at = upload["capture_at"]
+                    else:
+                        image = prepare_image(self.uploads / upload)
                     if image.rejection:
                         status, reason = "REJECTED", image.rejection
                     elif area and image.camera and not contains(area["geometry"]["coordinates"][0], image.camera):
@@ -134,7 +183,9 @@ class JobManager:
                         self.update(ident, "INFERENCE")
                         detections = detector.predict(image.pixels)
                         self.update(ident, "GEO_MATCHING")
-                        if image.camera and area:
+                        if remote:
+                            road_id, confidence = upload["road_id"], upload["location_confidence"]
+                        elif image.camera and area:
                             roads = self.db.nearby_roads(ident, image.camera)
                             road_id, confidence = match_road(image.camera, image.heading, roads)
                         status = "COMPLETED"
@@ -147,17 +198,21 @@ class JobManager:
                         success, preview_bytes = detector.cv2.imencode(".jpg", preview)
                         if success:
                             (self.previews / f"{image_id}.jpg").write_bytes(preview_bytes.tobytes())
-                except (OSError, ValueError, RuntimeError) as exc:
-                    status, reason = "FAILED", str(exc) if isinstance(exc, ValueError) else "Снимок не удалось обработать"
+                except (OSError, ValueError, RuntimeError, ProviderError) as exc:
+                    if isinstance(exc, ProviderError) and exc.status in (401, 403, 429, 503):
+                        raise
+                    status, reason = "FAILED", str(exc) if isinstance(exc, (ValueError, ProviderError)) else "Снимок не удалось обработать"
                     detections = []
                 with self.db.connect() as db:
                     db.execute(
                         """INSERT INTO analysis_images
-                           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                         (image_id, ident, name, status, reason,
                          encode(image.camera) if image and image.camera else None, image.heading if image else None,
                          road_id, confidence, image.width if image else None, image.height if image else None,
-                         image.captured_at if image else None, image.quality if image else None),
+                         image.captured_at if image else None, image.quality if image else None,
+                         encode(source_metadata) if source_metadata else None,
+                         upload["position_m"] if remote and road_id else None),
                     )
                     db.executemany("INSERT INTO detections VALUES (?,?,?,?,?)",
                                    ((uid(), image_id, d["class_name"], d["confidence"], encode(d["bbox"])) for d in detections))
@@ -171,16 +226,19 @@ class JobManager:
             final, error = ("CANCELLED", None) if cancel.is_set() else ("COMPLETED", None)
             if final == "COMPLETED" and run["failed_images"] == run["total_images"]:
                 final, error = "FAILED", "Все снимки завершились ошибкой. Причины доступны в списке снимков."
-        except ValueError as exc:
+        except (ValueError, ProviderError) as exc:
             error = str(exc)
         except Exception as exc:
             logging.error("Analysis worker: %s", type(exc).__name__)
         finally:
             try:
+                if cancel.is_set():
+                    final, error = "CANCELLED", None
                 self.update(ident, final, error)
             finally:
                 with self.guard:
-                    for upload, _ in items:
-                        (self.uploads / upload).unlink(missing_ok=True)
+                    if not remote:
+                        for upload, _ in items:
+                            (self.uploads / upload).unlink(missing_ok=True)
                     self.jobs.pop(ident, None)
                     self.running = None

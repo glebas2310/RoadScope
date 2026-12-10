@@ -2,7 +2,7 @@ name: RoadScope Windows
 
 on:
   push:
-    branches: [main, fix/tauri-desktop, fix/mapillary]
+    branches: [main, fix/tauri-desktop, fix/mapillary, feat/territory-analysis]
   workflow_dispatch:
 
 permissions:
@@ -69,5 +69,5 @@ jobs:
         run: |
           $tag = 'windows-' + $env:GITHUB_SHA.Substring(0, 12)
           $installer = '.work/tauri-release/RoadScope-Setup-x64.exe'
-          gh release create $tag $installer --target $env:GITHUB_SHA --title 'RoadScope 0.2.1 for Windows x64' --notes 'Repairs Mapillary connection validation, preserves Windows DPAPI token storage, and shows provider-specific errors. The installed EXE is tested against the live Graph API before release.'
+          gh release create $tag $installer --target $env:GITHUB_SHA --title 'RoadScope 0.3.0 for Windows x64' --notes 'One-click territory surveys with OpenStreetMap, Mapillary and samdutse.pt. Includes spatial frame selection, estimated road coverage, and on-map results.'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

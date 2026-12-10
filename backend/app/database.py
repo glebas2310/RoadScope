@@ -108,7 +108,7 @@ class Database:
 
     def results(self, ident):
         with self.connect() as db:
-            images = [decode_row(row, "camera") for row in db.execute(
+            images = [decode_row(row, "camera", "source_metadata") for row in db.execute(
                 "SELECT * FROM analysis_images WHERE analysis_id=? ORDER BY rowid", (ident,))]
             detections = [decode_row(row, "bbox", "camera") for row in db.execute(
                 """SELECT d.*, i.name AS image_name, i.camera, i.road_segment_id, i.location_confidence,

@@ -7,7 +7,7 @@ const main = $("#main"), inspector = $("#inspector"), dialog = $("#preview");
 const state = {
   page: "map", status: null, areas: [], active: null, roads: null, images: null,
   center: null, radius: 1000, mode: "radius", vertices: [], namedPlace: "",
-  startDate: "", endDate: "", busy: new Set(),
+  busy: new Set(),
 };
 const navigation = [
   ["map", "map", "Карта"], ["overview", "chart", "Обзор"],
@@ -207,6 +207,7 @@ function renderMap() {
         ${button("Полигон", `data-mode="polygon" aria-pressed="${state.mode === "polygon"}"`, "polygon")}
       </div>
       ${state.resultsOnMap ? button("Скрыть результаты", 'id="hide-map-results"', "x") : ""}
+      ${button("Анализировать территорию", 'id="analyze-territory"', "activity", true)}
     </div>
     <div class="map-stage" id="map-stage">
       <div id="tile-status" class="map-message" aria-live="polite"></div>
@@ -229,6 +230,7 @@ function renderMap() {
   map.onMove(map.center, map.zoom);
   updateMap();
   bind("#zoom-in", () => map.zoomAt(1));
+  bind("#analyze-territory", startTerritory);
   bind("#zoom-out", () => map.zoomAt(-1));
   bind("#hide-map-results", () => { state.resultsOnMap = state.road = null; renderMap(); renderInspector(); });
   bind("#focus-map", () => {
@@ -285,16 +287,19 @@ async function saveArea() {
   const name = $("#area-name")?.value;
   const body = { name, kind: state.mode, center: state.center, radius: state.radius, vertices: state.vertices };
   state.areaError = "";
+  let saved;
   await work("area", async () => {
     try {
       const area = await api("/areas", { method: "POST", data: body });
       state.areas.unshift(area);
       await selectArea(area.id);
+      saved = area;
       footer("Территория сохранена");
     } catch (err) {
       state.areaError = err.message;
     }
   });
+  return saved;
 }
 function viewMapInspector() {
   const canSave = state.mode === "radius" ? Boolean(state.center) : state.vertices.length >= 3;
@@ -326,27 +331,34 @@ function viewMapInspector() {
       <input type="file" id="roads-file" accept=".json,application/json" hidden>
     </div>
     <div><h3>Снимки Mapillary</h3><p class="meta">${shotStatus}</p></div>
-    ${state.status?.mapillary_configured && state.active ? `<div class="grid-two"><label class="field-label">С даты<input type="date" class="field" id="since" value="${esc(state.startDate)}"></label><label class="field-label">По дату<input type="date" class="field" id="until" value="${esc(state.endDate)}"></label></div>
-      ${button(busy("images") ? "Поиск снимков…" : "Найти снимки", `id="fetch-images" ${busy("images") ? "disabled" : ""}`)}`
+    ${state.status?.mapillary_configured && state.active ?
+      button(busy("images") ? "Поиск снимков…" : "Найти снимки", `id="fetch-images" ${busy("images") ? "disabled" : ""}`)
       : !state.status?.mapillary_configured ? button("Настроить Mapillary", 'id="settings-map"') : ""}
     ${error(state.imageError)}
-    ${state.images?.limited ? '<p class="callout warning">Достигнут лимит запроса. Уменьшите область или укажите даты.</p>' : ""}`);
+    ${state.images?.limited ? '<p class="callout warning">Территория проверена частично. Для подробного поиска уменьшите границы.</p>' : ""}`);
+  const segmentFrames = state.resultsOnMap?.images.filter(image => image.road_segment_id === state.road?.id) || [];
   const selected = state.road ? panel("Сегмент дороги", "route", `
       <h3>${esc(state.road.name)}</h3>
       ${details([["Тип", state.road.highway_type], ["Длина", distance(state.road.length_m)],
-        ["Оценка", state.road.valid_image_count ? "Не откалибрована" : "Недостаточно данных"],
+        ["Оценка", state.road.quality_score != null ? `${number(state.road.quality_score)} / 10` : state.road.valid_image_count ? "Не откалибрована" : "Недостаточно данных"],
         ...(state.road.valid_image_count ? [["Наблюдения", state.road.observation_count], ["Предв. индекс", number(state.road.damage_index)]] : [])])}
-      <a href="https://www.openstreetmap.org/way/${esc(state.road.osm_way_id)}" target="_blank" rel="noreferrer">Открыть в OpenStreetMap</a>`)
+      <a href="https://www.openstreetmap.org/way/${esc(state.road.osm_way_id)}" target="_blank" rel="noreferrer">Открыть в OpenStreetMap</a>
+      ${segmentFrames.length ? `<div class="inline-list">${segmentFrames.map(image =>
+        `<button type="button" class="list-cell" data-segment-frame="${image.id}"><strong>Снимок с рамками</strong><span class="meta">${time(image.captured_at)}</span></button>`).join("")}</div>` : ""}`)
     : state.image ? panel("Снимок Mapillary", "camera", `
       ${details([["Дата", time(state.image.capture_at)], ["Автор", state.image.creator || "Не указан"]])}
       ${button("Посмотреть снимок", 'id="open-mapillary"', "camera", true)}`) : "";
   const roads = state.roads?.length ? panel("Сегменты", "route", `<div class="inline-list">${state.roads.slice(0, 300).map(road =>
     `<button class="list-cell" type="button" data-road="${road.id}" aria-pressed="${road.id === state.road?.id}"><strong>${esc(road.name)}</strong><span class="meta">${distance(road.length_m)}</span></button>`).join("")}</div>
       ${state.roads.length > 300 ? '<p class="meta">В списке первые 300. Остальные сегменты доступны на карте.</p>' : ""}`) : "";
-  const images = state.images?.images.length ? panel("Съёмка", "camera", `<div class="inline-list">${state.images.images.map(image =>
+  const images = state.images?.images.length ? panel("Съёмка", "camera", `<div class="inline-list">${state.images.images.slice(0, 300).map(image =>
     `<button class="list-cell" type="button" data-shot="${image.id}" aria-pressed="${image.id === state.image?.id}"><strong>${esc(image.creator || "Mapillary")}</strong><span class="meta">${time(image.capture_at)}</span></button>`).join("")}</div>`) : "";
-  const resultLegend = state.resultsOnMap ? panel("Результаты обследования", "activity",
-    '<p class="muted">Точки показывают позиции камер. Сплошные линии отмечают сегменты с пригодными снимками.</p>') : "";
+  const resultLegend = state.resultsOnMap ? panel("Результаты обследования", "activity", `
+    <p class="muted">Синий — обследовано, выбоины не обнаружены. Янтарный — есть детекции. Серый пунктир — недостаточно данных.</p>
+    ${details([["Выбоины · оценка", number(state.resultsOnMap.pothole_count)],
+                ["Обследованная длина", distance(state.resultsOnMap.observed_length_m)],
+                ["Покрытие дорожной сети", percent(state.resultsOnMap.coverage)]])}
+    ${button("Все результаты", 'id="return-report"')}`) : "";
   inspector.innerHTML = resultLegend + selected + areaSection + sources + images + roads;
   bind("#area-name", e => { state.namedPlace = e.target.value; }, inspector, "input");
   bind("#radius-select", e => {
@@ -370,8 +382,8 @@ function viewMapInspector() {
     if (file) fetchRoads(file);
   }, inspector, "change");
   bind("#fetch-images", fetchImages);
-  bind("#since", e => { state.startDate = e.target.value; }, inspector, "change");
-  bind("#until", e => { state.endDate = e.target.value; }, inspector, "change");
+  bind("#return-report", () => { state.report = state.resultsOnMap; state.run = state.report.run; go("overview"); });
+  inspector.querySelectorAll("[data-segment-frame]").forEach(node => node.onclick = () => openLocal(node.dataset.segmentFrame));
   bind("#settings-map", () => go("settings"));
   bind("#open-mapillary", () => openMapillary(state.image.id));
   inspector.querySelectorAll("[data-road]").forEach(node => node.onclick = () => {
@@ -419,7 +431,7 @@ async function fetchImages() {
   state.imageError = "";
   await work("images", async () => {
     try {
-      const params = new URLSearchParams({ area_id: id, from: state.startDate, to: state.endDate });
+      const params = new URLSearchParams({ area_id: id });
       const images = await api(`/mapillary/images?${params}`);
       if (state.active?.id === id) { state.images = images; updateMap(); }
     } catch (err) {
@@ -568,24 +580,31 @@ function progress(run) {
   if (!run) return "";
   return `<div class="card">
     <div class="panel-title">${icon("activity")}<h2>${statuses[run.status] ?? esc(run.status)}</h2></div>
-    <progress aria-label="Обработанные снимки" value="${run.processed_images}" max="${run.total_images}"></progress>
-    <p class="meta" role="status">Обработано ${run.processed_images} из ${run.total_images} · Ошибок ${run.failed_images} · Исключено ${run.rejected_images}</p>
+    ${run.total_images ? `<progress aria-label="Обработанные снимки" value="${run.processed_images}" max="${run.total_images}"></progress>
+    <p class="meta" role="status">Обработано ${run.processed_images} из ${run.total_images} · Ошибок ${run.failed_images} · Исключено ${run.rejected_images}</p>`
+      : done(run.status) ? "" : '<progress aria-label="Подготовка обследования"></progress>'}
+    ${run.stage_detail ? `<p class="meta" role="status">${esc(run.stage_detail)}</p>` : ""}
     ${error(run.error_message)}
     ${done(run.status) ? "" : `<div class="actions">${button("Отменить обследование", 'id="cancel-run"')}</div>`}
     </div>`;
 }
 function reportView(report) {
   if (!report) return "";
-  const count = report.detections.filter(d => d.review_status !== "false_positive").length;
+  const count = report.pothole_count;
+  const dates = report.capture_dates || [];
   const bySegment = report.segments.filter(s => s.valid_image_count > 0);
   return `<section class="card"><h2>Результаты обследования</h2>
     <div class="metrics">
-      <div class="metric"><strong>${report.valid_images}</strong><span class="meta">Пригодные снимки</span></div>
-      <div class="metric"><strong>${count}</strong><span class="meta">Наблюдения дефектов</span></div>
-      <div class="metric"><strong>${percent(report.coverage)}</strong><span class="meta">Покрытие сегментами</span></div>
+      <div class="metric"><strong>${report.run.processed_images}</strong><span class="meta">Обработано · пригодно ${report.valid_images}</span></div>
+      <div class="metric"><strong>${count}</strong><span class="meta">Обнаруженные выбоины · оценка</span></div>
+      <div class="metric"><strong>${percent(report.coverage)}</strong><span class="meta">Покрытие дорожной сети</span></div>
     </div>
-    <p class="meta">Длина сегментов с наблюдениями: ${distance(report.observed_length_m)} · Загруженная сеть: ${distance(report.length_m)}</p>
-    <p class="callout warning">Оценка не откалибрована. Количество наблюдений может включать один дефект на нескольких снимках.</p>
+    <p class="meta">Обследованная длина: ${distance(report.observed_length_m)} · Загруженная сеть: ${distance(report.length_m)}</p>
+    <p class="meta">Даты съёмки: ${dates.length ? esc(dates.join(", ")) : "нет данных"}</p>
+    ${report.damage_index == null ? "" : `<p class="meta">Предварительный индекс: ${number(report.damage_index)} выбоин на км обследованной сети</p>`}
+    <p class="callout warning">${report.calibrated && report.quality_score != null ? `Оценка: ${number(report.quality_score)} / 10`
+      : "Оценка по шкале 0–10 не откалибрована. Повторные наблюдения одного дефекта возможны."}</p>
+    ${report.run.coverage_limited ? '<p class="meta">Обследована выборка. Уменьшите область для более плотного покрытия.</p>' : ""}
     <div class="actions">
       ${button("CSV", 'data-export="csv"', "download")}
       ${button("GeoJSON", 'data-export="geojson"', "download")}
@@ -600,7 +619,7 @@ function reportView(report) {
     ${report.images.length ? `<div class="inline-list">${report.images.map(i => {
       const found = report.detections.filter(d => d.image_id === i.id).length;
       return `<button type="button" class="list-cell" data-local="${i.id}"><strong>${esc(i.name)}</strong>
-        <span class="meta">${i.status === "COMPLETED" ? `${found} детекций` : esc(i.reason || statuses[i.status])}</span></button>`;
+        <span class="meta">${time(i.captured_at)} · ${i.status === "COMPLETED" ? `${found} детекций` : esc(i.reason || statuses[i.status])}</span></button>`;
     }).join("")}</div>` : '<p class="muted">Снимки ещё не обработаны.</p>'}</section>`;
 }
 function renderOverview() {
@@ -648,6 +667,24 @@ async function showReportMap() {
   if (!area && coordinates) map.go(coordinates, 14);
   renderMap(); renderInspector();
 }
+async function startTerritory() {
+  if (busy("territory")) return;
+  if (state.run && !done(state.run.status)) { go("overview"); return; }
+  if (!state.status?.mapillary_configured) { footer("Подключите Mapillary в настройках."); return; }
+  if (!state.status?.model) { footer("Детектор samdutse.pt недоступен."); return; }
+  state.busy.add("territory");
+  try {
+    const draft = state.mode === "radius" ? state.center : state.vertices.length >= 3;
+    const area = draft ? await saveArea() : state.active;
+    if (!area) { footer("Выберите центр или границы территории."); return; }
+    state.run = await api("/analyses/territory", { method: "POST", data: { area_id: area.id } });
+    state.report = state.resultsOnMap = null;
+    state.runError = "";
+    go("overview");
+    watchRun(state.run.id);
+  } catch (err) { footer(err.message); }
+  finally { state.busy.delete("territory"); }
+}
 async function startAnalysis(event) {
   event.preventDefault();
   if (busy("analysis")) return;
@@ -689,7 +726,8 @@ function watchRun(id) {
         const report = await api(`/analyses/${id}/summary`);
         if (state.run?.id !== id) return;
         state.report = report;
-        if (state.page === "overview") { renderOverview(); renderInspector(); }
+        if (state.page === "overview" && report.run.source === "mapillary" && report.run.status === "COMPLETED") await showReportMap();
+        else if (state.page === "overview") { renderOverview(); renderInspector(); }
         if (state.page === "history") refreshRuns();
         return;
       }
@@ -714,12 +752,15 @@ async function exportReport(format) {
   } catch (err) { footer(err.message); }
 }
 async function openLocal(id, selected) {
-  const shot = state.report?.images.find(i => i.id === id);
+  const sourceReport = state.page === "map" ? state.resultsOnMap : state.report;
+  const shot = sourceReport?.images.find(i => i.id === id);
   if (!shot) return;
-  const detections = state.report.detections.filter(d => d.image_id === id);
+  const detections = sourceReport.detections.filter(d => d.image_id === id);
   if (!detections.some(d => d.id === selected)) selected = detections[0]?.id;
   modal(shot.name, `<p class="meta">${esc(shot.reason || statuses[shot.status])}
-    · Геопривязка: ${shot.road_segment_id ? percent(shot.location_confidence) : "нет надёжного совпадения"}</p>
+    · ${time(shot.captured_at)} · Геопривязка: ${shot.road_segment_id ? percent(shot.location_confidence) : "нет надёжного совпадения"}</p>
+    ${shot.source_metadata ? `<p class="meta"><a href="${esc(shot.source_metadata.source_url)}" target="_blank" rel="noreferrer">Снимок Mapillary</a>
+      · ${esc(shot.source_metadata.creator || "Автор не указан")} · <a href="${esc(shot.source_metadata.license)}" target="_blank" rel="noreferrer">CC BY-SA</a></p>` : ""}
     <canvas class="preview-image" id="local-image" role="img" aria-label="Снимок с рамками детекций"></canvas>
     <p class="meta" id="preview-error"></p>
     <div id="preview-boxes">${detections.map(d => `<button type="button" class="control" data-box="${d.id}" aria-pressed="${d.id === selected}">
@@ -749,7 +790,7 @@ async function openLocal(id, selected) {
       node.disabled = true;
       try {
         await api(`/detections/${detection.id}/review`, { method: "POST", data: { status: node.dataset.review } });
-        const report = await api(`/analyses/${state.run.id}/summary`);
+        const report = await api(`/analyses/${sourceReport.run.id}/summary`);
         state.report = report;
         detection.review_status = report.detections.find(d => d.id === detection.id)?.review_status;
         if (state.resultsOnMap?.run.id === report.run.id) {

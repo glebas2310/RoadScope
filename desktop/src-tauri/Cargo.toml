@@ -1,6 +1,6 @@
 [package]
 name = "roadscope"
-version = "0.2.1"
+version = "0.3.0"
 description = "RoadScope desktop"
 edition = "2021"
 
