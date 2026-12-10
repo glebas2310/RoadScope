@@ -8,7 +8,7 @@ from pathlib import Path
 from uuid import UUID
 
 from .database import encode, now, uid
-from .area_analysis import discover_images, download_frame, select_frames
+from .area_analysis import MAX_CONSECUTIVE_FAILURES, discover_images, download_frame, select_frames, temporary_failure
 from .geo import contains, match_road
 from .ml import Detector, prepare_image
 from .model_config import model_record
@@ -155,6 +155,8 @@ class JobManager:
                 self.update(ident, "LOADING_MODEL")
                 self.detector = Detector()
             detector = self.detector
+            consecutive_failures = 0
+            last_network_error = None
             for upload, name in items:
                 if cancel.is_set():
                     break
@@ -163,10 +165,11 @@ class JobManager:
                 detections = []
                 source_metadata = None
                 image_id = uid()
+                connection_failure = False
                 try:
                     if remote:
                         self.update(ident, "DOWNLOADING")
-                        content, source_metadata = download_frame(remote[0], upload, IMAGE_LIMIT)
+                        content, source_metadata = download_frame(remote[0], upload, IMAGE_LIMIT, cancel)
                         if cancel.is_set():
                             break
                         self.update(ident, "PREPROCESSING")
@@ -199,8 +202,11 @@ class JobManager:
                         if success:
                             (self.previews / f"{image_id}.jpg").write_bytes(preview_bytes.tobytes())
                 except (OSError, ValueError, RuntimeError, ProviderError) as exc:
-                    if isinstance(exc, ProviderError) and exc.status in (401, 403, 429, 503):
+                    if isinstance(exc, ProviderError) and exc.status in (401, 403, 429):
                         raise
+                    if remote and temporary_failure(exc):
+                        connection_failure = True
+                        last_network_error = str(exc)
                     status, reason = "FAILED", str(exc) if isinstance(exc, (ValueError, ProviderError)) else "Снимок не удалось обработать"
                     detections = []
                 with self.db.connect() as db:
@@ -221,10 +227,19 @@ class JobManager:
                            failed_images=failed_images+?, rejected_images=rejected_images+? WHERE id=?""",
                         (int(status == "FAILED"), int(status == "REJECTED"), ident),
                     )
+                    if connection_failure:
+                        db.execute("UPDATE analysis_runs SET coverage_limited=1 WHERE id=?", (ident,))
+                consecutive_failures = consecutive_failures + 1 if connection_failure else 0
+                if consecutive_failures >= MAX_CONSECUTIVE_FAILURES:
+                    break
             self.update(ident, "AGGREGATING")
             run = self.db.run(ident)
             final, error = ("CANCELLED", None) if cancel.is_set() else ("COMPLETED", None)
-            if final == "COMPLETED" and run["failed_images"] == run["total_images"]:
+            if final == "COMPLETED" and last_network_error and run["processed_images"] == run["failed_images"] + run["rejected_images"]:
+                final, error = "FAILED", last_network_error
+            elif final == "COMPLETED" and consecutive_failures >= MAX_CONSECUTIVE_FAILURES:
+                error = f"Загрузка оставшихся снимков остановлена. {last_network_error}"
+            elif final == "COMPLETED" and run["failed_images"] == run["total_images"]:
                 final, error = "FAILED", "Все снимки завершились ошибкой. Причины доступны в списке снимков."
         except (ValueError, ProviderError) as exc:
             error = str(exc)

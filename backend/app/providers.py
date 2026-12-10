@@ -86,10 +86,10 @@ def mapillary_network_error(exc, host="graph.mapillary.com"):
     elif isinstance(reason, socket.gaierror):
         detail = f"Не удалось разрешить адрес {host} (DNS)."
     elif isinstance(reason, TimeoutError):
-        detail = "Время ожидания ответа Mapillary истекло."
+        detail = f"Время ожидания ответа Mapillary истекло ({host})."
     else:
         detail = f"Не удалось подключиться к {host}. Проверьте сеть и прокси."
-    logging.getLogger("roadscope.mapillary").warning("Graph API network: %s", detail)
+    logging.getLogger("roadscope.mapillary").warning("Mapillary network: %s", detail)
     return MapillaryError("network", detail, 503)
 
 
@@ -128,14 +128,18 @@ def request_json(service, url, params=None, *, form=None, token=None, timeout=15
                 exc.close()
         except (URLError, OSError) as exc:
             if token:
-                raise mapillary_network_error(exc) from None
-            reason = exc.reason if isinstance(exc, URLError) else exc
-            host = urlparse(url).hostname
-            for kind, detail in ((socket.gaierror, "ошибка DNS"), (ssl.SSLError, "ошибка TLS"),
-                                 (TimeoutError, "истекло время ожидания")):
-                if isinstance(reason, kind):
-                    raise ProviderError(f"{service} ({host}): {detail}.", 503) from None
-            raise ProviderError(f"{service} недоступен. Проверьте интернет и повторите запрос.", 503) from None
+                failure = mapillary_network_error(exc, urlparse(url).hostname)
+                reason = exc.reason if isinstance(exc, URLError) else exc
+                if attempt or not isinstance(reason, (TimeoutError, ConnectionError)):
+                    raise failure from None
+            else:
+                reason = exc.reason if isinstance(exc, URLError) else exc
+                host = urlparse(url).hostname
+                for kind, detail in ((socket.gaierror, "ошибка DNS"), (ssl.SSLError, "ошибка TLS"),
+                                     (TimeoutError, "истекло время ожидания")):
+                    if isinstance(reason, kind):
+                        raise ProviderError(f"{service} ({host}): {detail}.", 503) from None
+                raise ProviderError(f"{service} недоступен. Проверьте интернет и повторите запрос.", 503) from None
         except (ValueError, UnicodeError):
             if token:
                 raise MapillaryError("unavailable", "Mapillary вернул некорректный ответ.") from None

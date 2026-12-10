@@ -604,7 +604,7 @@ function reportView(report) {
     ${report.damage_index == null ? "" : `<p class="meta">Предварительный индекс: ${number(report.damage_index)} выбоин на км обследованной сети</p>`}
     <p class="callout warning">${report.calibrated && report.quality_score != null ? `Оценка: ${number(report.quality_score)} / 10`
       : "Оценка по шкале 0–10 не откалибрована. Повторные наблюдения одного дефекта возможны."}</p>
-    ${report.run.coverage_limited ? '<p class="meta">Обследована выборка. Уменьшите область для более плотного покрытия.</p>' : ""}
+    ${report.run.coverage_limited ? '<p class="meta">Покрытие частичное. Использованы доступные снимки из выборки.</p>' : ""}
     <div class="actions">
       ${button("CSV", 'data-export="csv"', "download")}
       ${button("GeoJSON", 'data-export="geojson"', "download")}

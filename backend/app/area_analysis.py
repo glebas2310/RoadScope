@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import gzip
+import time
 from io import BytesIO
 from collections import defaultdict, deque
 from urllib.error import HTTPError, URLError
@@ -22,6 +23,24 @@ WORLD = 1 << ZOOM
 TILE_BUDGET = 64
 FRAME_BUDGET = 320
 TILE_HOST = "tiles.mapillary.com"
+MAX_CONSECUTIVE_FAILURES = 3
+
+
+def temporary_failure(error):
+    return isinstance(error, MapillaryError) and error.status in (502, 503, 504)
+
+
+def retry_once(operation, cancel=None):
+    try:
+        return operation()
+    except MapillaryError as error:
+        if not temporary_failure(error):
+            raise
+        if cancel is None:
+            time.sleep(1)
+        elif cancel.wait(1):
+            raise
+        return operation()
 
 
 def tile_xy(lon, lat):
@@ -105,24 +124,46 @@ def tile_images(token, x, y, ring):
 def discover_images(token, ring, cancel=None, progress=None, start=None, end=None):
     west, south, east, north = bounds(ring)
     first = None
+    last_failure = None
     if (east - west) * (north - south) < MAPILLARY_BOX_AREA:
-        first = mapillary_list(token, ring, start=start, end=end)
-        if not first["limited"] or start or end:
+        try:
+            first = mapillary_list(token, ring, start=start, end=end)
+        except MapillaryError as error:
+            if not temporary_failure(error):
+                raise
+            last_failure = error
+        if first is not None and (not first["limited"] or start or end):
             return first
     plan, limited = tile_plan(ring)
     by_id = {image["id"]: image for image in (first or {}).get("images", [])}
+    consecutive_failures = 0
+    incomplete = False
     for index, (x, y) in enumerate(plan):
         if cancel and cancel.is_set():
             break
         if progress:
             progress(index, len(plan))
-        for image in tile_images(token, x, y, ring):
+        try:
+            images = retry_once(lambda: tile_images(token, x, y, ring), cancel)
+        except MapillaryError as error:
+            if not temporary_failure(error):
+                raise
+            incomplete = True
+            last_failure = error
+            consecutive_failures += 1
+            if consecutive_failures >= MAX_CONSECUTIVE_FAILURES:
+                break
+            continue
+        consecutive_failures = 0
+        for image in images:
             date = image["capture_at"]
             if (start and (not date or date[:10] < start)) or (end and (not date or date[:10] > end)):
                 continue
             by_id.setdefault(image["id"], image)
+    if incomplete and not by_id and not (cancel and cancel.is_set()):
+        raise last_failure
     return {"images": sorted(by_id.values(), key=lambda image: image["capture_at"] or "", reverse=True),
-            "limited": limited, "limit": TILE_BUDGET, "tiles": len(plan)}
+            "limited": limited or incomplete, "limit": TILE_BUDGET, "tiles": len(plan)}
 
 
 def road_position(camera, road):
@@ -185,7 +226,7 @@ def select_frames(images, nearby, cancel, budget=FRAME_BUDGET):
     return chosen, sampled or bool(queues)
 
 
-def download_frame(token, candidate, maximum):
+def download_frame(token, candidate, maximum, cancel=None):
     frame = mapillary_image(token, candidate["id"])
     url = frame.get("thumbnail", "")
     address = urlsplit(url)
@@ -196,6 +237,12 @@ def download_frame(token, candidate, maximum):
     if frame.get("camera_type") in ("spherical", "panorama"):
         raise ValueError("Панорамный кадр пропущен.")
     request = Request(url, headers={"User-Agent": USER_AGENT})
+    content = retry_once(lambda: read_thumbnail(request, host, maximum), cancel)
+    metadata = {key: frame.get(key) for key in ("source_url", "creator", "sequence", "license")}
+    return content, {**metadata, "source": "mapillary", "external_id": frame["id"], "license": LICENSE}
+
+
+def read_thumbnail(request, host, maximum):
     try:
         with build_opener(NoCredentialRedirect).open(request, timeout=10) as response:
             if not response.headers.get_content_type().startswith("image/"):
@@ -209,5 +256,4 @@ def download_frame(token, candidate, maximum):
         raise mapillary_network_error(exc, host) from None
     if not content or len(content) > maximum:
         raise ValueError("Снимок Mapillary пустой или превышает допустимый размер.")
-    metadata = {key: frame.get(key) for key in ("source_url", "creator", "sequence", "license")}
-    return content, {**metadata, "source": "mapillary", "external_id": frame["id"], "license": LICENSE}
+    return content

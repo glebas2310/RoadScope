@@ -12,7 +12,7 @@ from backend.app.area_analysis import discover_images, tile_images, tile_lonlat,
 from backend.app.geo import circle, distance
 from backend.app.jobs import TERMINAL
 from backend.app.model_config import model_record
-from backend.app.providers import ProviderError, road_network
+from backend.app.providers import MapillaryError, ProviderError, road_network
 from backend.app.results import observed_meters
 
 
@@ -51,6 +51,19 @@ class TerritoryTests(unittest.TestCase):
             roads = road_network(ring)
         self.assertEqual(roads[0]["osm_way_id"], "3")
         self.assertIn("api.openstreetmap.org/api/0.6/map?bbox=", osm.call_args.args[0].full_url)
+
+    @patch("backend.app.area_analysis.time.sleep")
+    def test_discovery_falls_back_to_tiles_and_preserves_partial_results(self, _sleep):
+        ring = circle((40.4, 56.13), 100)
+        timeout = MapillaryError("network", "Mapillary timed out", 503)
+        image = {"id": "123", "capture_at": "2026-09-01"}
+        with patch("backend.app.area_analysis.mapillary_list", side_effect=timeout), \
+                patch("backend.app.area_analysis.tile_plan", return_value=([(1, 1), (1, 2)], False)), \
+                patch("backend.app.area_analysis.tile_images", side_effect=[timeout, timeout, [image]]) as tiles:
+            result = discover_images("test", ring)
+        self.assertEqual(tiles.call_count, 3)
+        self.assertEqual(result["images"], [image])
+        self.assertTrue(result["limited"])
 
     def test_decodes_image_tile(self):
         try:
@@ -92,11 +105,11 @@ class TerritoryTests(unittest.TestCase):
             self.fail("worker did not finish")
 
         with tempfile.TemporaryDirectory() as tmp, patch("backend.app.api.road_network", return_value=[road]), \
+                patch("backend.app.api.TokenStore.read", return_value="MLY|test-token"), \
                 patch("backend.app.jobs.discover_images", return_value={"images": [frame], "limited": False}) as discover, \
-                patch("backend.app.jobs.download_frame", return_value=(b"image", {"sequence": "s", "source": "mapillary"})), \
+                patch("backend.app.jobs.download_frame", return_value=(b"image", {"sequence": "s", "source": "mapillary"})) as download, \
                 patch("backend.app.jobs.prepare_image", return_value=prepared):
             api = API(Path(tmp))
-            api.tokens.save("MLY|test-token")
             api.jobs.detector = detector
             area = api.dispatch("POST", ["areas"], {}, area_body)
             route = {"area_id": area["id"]}
@@ -109,6 +122,15 @@ class TerritoryTests(unittest.TestCase):
             self.assertEqual(report["capture_dates"], ["2026-09-01"])
             self.assertEqual(report["images"][0]["road_segment_id"], "road-test")
             self.assertEqual(report["damage_index"], 20)
+            selected = {**frame, "road_id": "road-test", "position_m": 50, "location_confidence": 1}
+            download.side_effect = [MapillaryError("network", "Mapillary timed out", 503), download.return_value]
+            with patch("backend.app.jobs.select_frames", return_value=([selected, {**selected, "id": "124"}], False)):
+                fallback = api.dispatch("POST", ["analyses", "territory"], {}, route)
+                fallback_run = terminal(api, fallback["id"])
+            self.assertEqual(fallback_run["status"], "COMPLETED")
+            self.assertEqual(fallback_run["failed_images"], 1)
+            self.assertEqual(fallback_run["processed_images"], 2)
+            self.assertEqual(fallback_run["coverage_limited"], 1)
             entered = threading.Event()
 
             def cancellable(_token, _ring, cancel, _progress):

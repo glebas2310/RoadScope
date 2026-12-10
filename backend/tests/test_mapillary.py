@@ -1,5 +1,6 @@
 import io
 import json
+import os
 import socket
 import ssl
 import tempfile
@@ -57,6 +58,16 @@ class MapillaryTests(unittest.TestCase):
                 self.assertNotIn("test-token-bytes", " ".join(logs.output))
 
     @patch("backend.app.providers.build_opener")
+    @patch("backend.app.providers.time.sleep")
+    def test_graph_retries_timeout_once(self, sleep, build):
+        response = io.BytesIO(b'{"data": []}')
+        response.status = 200
+        build.return_value.open.side_effect = [URLError(TimeoutError()), response]
+        self.assertEqual(mapillary_probe(TOKEN), 0)
+        self.assertEqual(build.return_value.open.call_count, 2)
+        sleep.assert_called_once()
+
+    @patch("backend.app.providers.build_opener")
     def test_network_diagnostics(self, build):
         for reason, detail in [(socket.gaierror(), "DNS"), (ssl.SSLError(), "TLS"), (TimeoutError(), "Время")]:
             with self.subTest(detail=detail), self.assertLogs("roadscope.mapillary"):
@@ -65,6 +76,7 @@ class MapillaryTests(unittest.TestCase):
                     mapillary_probe(TOKEN)
                 self.assertEqual(err.exception.state, "network")
 
+    @unittest.skipUnless(os.name == "nt", "requires Windows DPAPI")
     @patch("backend.app.api.mapillary_probe")
     def test_local_http_validation_dpapi_restart_recheck_and_failed_replacement(self, probe):
         def http(server, target, method="GET", body=None):
