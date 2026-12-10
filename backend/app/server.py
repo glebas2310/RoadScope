@@ -181,6 +181,7 @@ def lock_directory(directory):
 
 
 def main():
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s %(message)s")
     parser = argparse.ArgumentParser(description="RoadScope local backend")
     data = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "RoadScope"
     parser.add_argument("--data", type=Path, default=data)

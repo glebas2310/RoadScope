@@ -4,6 +4,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import threading
 import time
 from datetime import date
 
@@ -11,7 +12,10 @@ from .database import Database, decode_row, encode, now, uid
 from .geo import area_geometry
 from .jobs import JobManager, TERMINAL, upload_id
 from .model_config import WEIGHTS, model_record
-from .providers import OSM_IMPORT_LIMIT, ProviderError, mapillary_image, mapillary_list, parse_road_export, road_network, search_places
+from .providers import (
+    OSM_IMPORT_LIMIT, MapillaryError, ProviderError, mapillary_image, mapillary_list,
+    mapillary_probe, parse_road_export, road_network, search_places,
+)
 from .results import export_csv, export_geojson, summary
 from .settings import TokenStore
 
@@ -23,6 +27,13 @@ class API:
         directory.mkdir(parents=True, exist_ok=True)
         self.db = Database(directory / "roadscope.sqlite3")
         self.tokens = TokenStore(directory)
+        self.mapillary_lock = threading.Lock()
+        try:
+            configured = bool(self.tokens.read())
+        except (OSError, RuntimeError, UnicodeError):
+            self.mapillary_status = {"configured": False, "state": "storage", "detail": "Не удалось прочитать токен из хранилища Windows."}
+        else:
+            self.mapillary_status = {"configured": configured, "state": "saved" if configured else "missing"}
         self.jobs = JobManager(self.db, directory)
 
     def cached(self, key, ttl, load):
@@ -48,10 +59,33 @@ class API:
         return result
 
     def token(self):
-        token = self.tokens.read()
+        try:
+            token = self.tokens.read()
+        except (OSError, RuntimeError, UnicodeError):
+            raise MapillaryError("storage", "Не удалось прочитать токен из хранилища Windows.") from None
         if not token:
-            raise ProviderError("Добавьте токен Mapillary в настройках.", 409)
+            raise MapillaryError("missing", "Добавьте токен Mapillary в настройках.", 409)
         return token
+
+    def mapillary_request(self, operation, *, candidate=None, checking=False):
+        with self.mapillary_lock:
+            configured = self.mapillary_status["configured"]
+            if checking:
+                self.mapillary_status = {"configured": configured, "state": "checking"}
+            try:
+                result = operation(self.token() if candidate is None else candidate)
+                if candidate is not None:
+                    try:
+                        self.tokens.save(candidate)
+                    except (OSError, RuntimeError):
+                        raise MapillaryError("storage", "Не удалось сохранить токен в хранилище Windows.") from None
+            except MapillaryError as exc:
+                self.mapillary_status = {
+                    "configured": configured and exc.state != "missing", "state": exc.state, "detail": str(exc)
+                }
+                raise
+            self.mapillary_status = {"configured": True, "state": "connected"}
+            return result
 
     def model_status(self):
         if self.jobs.detector is not None:
@@ -65,7 +99,8 @@ class API:
                 return {"status": "ok"}
             case "GET", ["system", "status" | "capabilities"]:
                 model, runtime = self.model_status()
-                return {"database": "ok", "mapillary_configured": self.tokens.file.exists(),
+                mapillary = self.mapillary_status
+                return {"database": "ok", "mapillary_configured": mapillary["configured"], "mapillary": mapillary,
                         "mapillary_inference": False, "ml_runtime": runtime, "model": model,
                         "model_config": model or model_record(),
                         "road_import_limit": OSM_IMPORT_LIMIT,
@@ -78,16 +113,22 @@ class API:
                     raise ValueError("Введите от 2 до 150 символов.")
                 return self.cached("geocode:" + term.casefold(), 7 * 86400, lambda: search_places(term))
             case "POST", ["integrations", "mapillary", "validate"]:
-                token = str(body.get("token", "")).strip()
-                if not 10 <= len(token) <= 4096 or not token.isascii() or not all(32 < ord(c) < 127 for c in token):
-                    raise ValueError("Введите действительный токен Mapillary.")
-                # A small valid bbox checks authorization independently of whether imagery exists.
-                mapillary_list(token, [[37.61, 55.75], [37.612, 55.75], [37.612, 55.752],
-                                      [37.61, 55.752], [37.61, 55.75]], limit=1)
-                self.tokens.save(token)
-                return {"configured": True, "validated": True}
+                value = body.get("token")
+                token = value.strip() if isinstance(value, str) else ""
+                if not 10 <= len(token) <= 4096 or not all(32 < ord(c) < 127 for c in token):
+                    exc = MapillaryError("invalid", "Введите токен Mapillary без префикса OAuth и внутренних пробелов.", 422)
+                    with self.mapillary_lock:
+                        self.mapillary_status = {**self.mapillary_status, "state": exc.state, "detail": str(exc)}
+                    raise exc
+                count = self.mapillary_request(mapillary_probe, candidate=token, checking=True)
+                return {"configured": True, "validated": True, "image_count": count}
+            case "POST", ["integrations", "mapillary", "recheck"]:
+                count = self.mapillary_request(mapillary_probe, checking=True)
+                return {"configured": True, "validated": True, "image_count": count}
             case "DELETE", ["integrations", "mapillary", "token"]:
-                self.tokens.delete()
+                with self.mapillary_lock:
+                    self.tokens.delete()
+                    self.mapillary_status = {"configured": False, "state": "missing"}
                 return {"configured": False}
             case "GET", ["mapillary", "images" | "coverage"]:
                 ring = self.area(query.get("area_id"))["geometry"]["coordinates"][0]
@@ -95,13 +136,13 @@ class API:
                 end = date.fromisoformat(query["to"]).isoformat() if query.get("to") else None
                 if start and end and start > end:
                     raise ValueError("Начальная дата позже конечной.")
-                result = mapillary_list(self.token(), ring, start=start, end=end)
+                result = self.mapillary_request(lambda token: mapillary_list(token, ring, start=start, end=end))
                 with self.db.connect() as db:
                     db.executemany("INSERT OR REPLACE INTO mapillary_images VALUES (?,?,?)",
                                    ((image["id"], encode(image), now()) for image in result["images"]))
                 return result
             case "GET", ["mapillary", "images", image_id]:
-                return mapillary_image(self.token(), image_id)
+                return self.mapillary_request(lambda token: mapillary_image(token, image_id))
             case "POST", ["areas"]:
                 geom = area_geometry(body)
                 name = str(body.get("name") or "Территория").strip()[:150] or "Территория"
