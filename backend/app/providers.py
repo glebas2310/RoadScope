@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlparse
 from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
+from xml.etree import ElementTree
 
 from .geo import bounds, contains, parse_roads, point
 
@@ -20,6 +21,7 @@ USER_AGENT = "RoadScope/0.1 (interactive Windows GIS; OpenStreetMap data)"
 GEOCODER = os.environ.get("ROADSCOPE_GEOCODER", "https://nominatim.openstreetmap.org/search")
 OVERPASS = os.environ.get("ROADSCOPE_OVERPASS", "https://overpass-api.de/api/interpreter")
 OVERPASS_FALLBACK = "https://overpass.private.coffee/api/interpreter"
+OSM_MAP = "https://api.openstreetmap.org/api/0.6/map"
 GRAPH = "https://graph.mapillary.com"
 MAPILLARY_PROBE = {"fields": "id", "limit": 1, "bbox": "40.3970,56.1260,40.3980,56.1270"}
 MAPILLARY_FIELDS = ("id,geometry,computed_geometry,captured_at,compass_angle,"
@@ -180,7 +182,46 @@ def road_network(ring):
             if exc.status in (400, 401, 403, 429):
                 raise ProviderError(f"{host}: {exc}", exc.status) from None
             failures.append(f"{host}: {exc}")
+    # The editing API is reserved for a single small fallback request; large
+    # extracts and frequent read traffic belong on Overpass.
+    if "ROADSCOPE_OVERPASS" not in os.environ and (east - west) * (north - south) <= 0.001:
+        try:
+            return osm_map_roads(ring)
+        except ProviderError as exc:
+            failures.append(f"api.openstreetmap.org: {exc}")
     raise ProviderError("Дорожная сеть OpenStreetMap недоступна. " + " ".join(failures), 503)
+
+
+def osm_map_roads(ring):
+    bbox = ",".join(f"{value:.7f}" for value in bounds(ring))
+    request = Request(f"{OSM_MAP}?bbox={bbox}", headers={"User-Agent": USER_AGENT, "Accept": "application/xml"})
+    try:
+        with urlopen(request, timeout=15) as response:
+            raw = response.read(OSM_IMPORT_LIMIT + 1)
+    except HTTPError as exc:
+        with exc:
+            raise ProviderError(f"OSM API ответил HTTP {exc.code}.", exc.code) from None
+    except (URLError, OSError) as exc:
+        reason = exc.reason if isinstance(exc, URLError) else exc
+        detail = "ошибка DNS" if isinstance(reason, socket.gaierror) else "ошибка TLS" if isinstance(reason, ssl.SSLError) else "нет ответа или соединения"
+        raise ProviderError(f"OSM API: {detail}.", 503) from None
+    if len(raw) > OSM_IMPORT_LIMIT:
+        raise ProviderError("Ответ OSM API слишком велик. Уменьшите территорию.")
+    try:
+        root = ElementTree.fromstring(raw)
+        if root.tag != "osm":
+            raise ValueError
+        nodes = {node.attrib["id"]: {"lon": float(node.attrib["lon"]), "lat": float(node.attrib["lat"])}
+                 for node in root.findall("node")}
+        ways = []
+        for way in root.findall("way"):
+            tags = {tag.attrib["k"]: tag.attrib["v"] for tag in way.findall("tag")}
+            if tags.get("highway") in OSM_ROAD_TYPES:
+                ways.append({"type": "way", "id": int(way.attrib["id"]), "tags": tags,
+                             "geometry": [nodes[nd.attrib["ref"]] for nd in way.findall("nd")]})
+        return parse_road_export({"elements": ways}, ring)
+    except (ElementTree.ParseError, KeyError, ValueError):
+        raise ProviderError("OSM API вернул неполную или некорректную геометрию.") from None
 
 
 def parse_road_export(result, ring):

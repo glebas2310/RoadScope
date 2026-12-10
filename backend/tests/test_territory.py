@@ -42,6 +42,16 @@ class TerritoryTests(unittest.TestCase):
         self.assertEqual(tiles.call_count, len(plan))
         self.assertEqual(result["images"], [image])
 
+    def test_small_network_falls_back_to_osm_map(self):
+        ring = circle((40.4, 56.13), 100)
+        xml = b'<osm><node id="1" lon="40.399" lat="56.13"/><node id="2" lon="40.401" lat="56.13"/>' \
+              b'<way id="3"><nd ref="1"/><nd ref="2"/><tag k="highway" v="residential"/></way></osm>'
+        with patch("backend.app.providers.request_json", side_effect=ProviderError("timeout", 503)), \
+                patch("backend.app.providers.urlopen", return_value=io.BytesIO(xml)) as osm:
+            roads = road_network(ring)
+        self.assertEqual(roads[0]["osm_way_id"], "3")
+        self.assertIn("api.openstreetmap.org/api/0.6/map?bbox=", osm.call_args.args[0].full_url)
+
     def test_decodes_image_tile(self):
         try:
             import mapbox_vector_tile

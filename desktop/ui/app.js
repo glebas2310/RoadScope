@@ -831,7 +831,7 @@ function renderInspector() {
     ["Среда ML", s?.ml_runtime ? "Доступна" : "Недоступна"], ["Модель", s?.model?.name || "Не подключена"]];
   inspector.innerHTML = state.page === "settings"
     ? panel("Состояние компонентов", "settings", details(pairs)) + panel("Источники данных", "layers",
-      '<p class="muted">OpenStreetMap поставляет карту и геометрию дорог. Mapillary доступен для просмотра. Модель обрабатывает локальные снимки.</p>')
+      '<p class="muted">OpenStreetMap поставляет карту и геометрию дорог. Детектор обрабатывает локальные снимки и доступные кадры Mapillary.</p>')
     : panel("Контекст обследования", "activity", details([
       ["Территория", state.run?.area_name || state.active?.name || "Не выбрана"],
       ["Модель", state.run?.model_snapshot.name || s?.model?.name || "Не подключена"],
